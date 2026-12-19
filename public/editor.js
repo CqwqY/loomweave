@@ -11,7 +11,9 @@ const state = {
   mode: 'edit',            // edit | preview
   vp: '3d',                // 3d | 2d
   gizmo: 'translate',      // translate | rotate | scale | rect
+  workspace: 'scene',      // scene | ui | assets
   selected: null,
+  openFile: null,
   layerVisible: { world: true, ui: true },
   aiPermission: 'pending'  // readonly | write | pending
 };
@@ -22,8 +24,8 @@ const canvas = document.getElementById('viewport');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x0b0d11);
-const grid = new THREE.GridHelper(40, 40, 0x334155, 0x1b2230);
+scene.background = new THREE.Color(0x050505);
+const grid = new THREE.GridHelper(40, 40, 0x2a2a2a, 0x1a1a1a);
 scene.add(grid);
 const axes = new THREE.AxesHelper(2);
 scene.add(axes);
@@ -115,7 +117,7 @@ function geoFor(kind) {
 
 function materialFor(entity) {
   const c = [...entity.components.values()].find((x) => x.type === 'MeshRenderer');
-  const color = c?.fields?.color || '#88aaff';
+  const color = c?.fields?.color || '#c9c9c9';
   return new THREE.MeshStandardMaterial({ color, transparent: true, opacity: entity.pending ? 0.45 : 1 });
 }
 
@@ -147,7 +149,7 @@ function syncObject(obj, entity) {
   obj.visible = state.layerVisible[entity.layer === 'ui' ? 'ui' : 'world'];
   if (obj.isMesh) {
     obj.material.opacity = entity.pending ? 0.45 : 1;
-    obj.material.color.set([...entity.components.values()].find((x) => x.type === 'MeshRenderer')?.fields?.color || '#88aaff');
+    obj.material.color.set([...entity.components.values()].find((x) => x.type === 'MeshRenderer')?.fields?.color || '#c9c9c9');
   }
 }
 
@@ -165,7 +167,7 @@ function rebuildViews() {
 
 // ---- selection + gizmo ---------------------------------------------------------
 
-const selBox = new THREE.Box3Helper(new THREE.Box3(), 0x4f8cff);
+const selBox = new THREE.Box3Helper(new THREE.Box3(), 0xe8b04a);
 selBox.visible = false;
 scene.add(selBox);
 
@@ -389,6 +391,10 @@ function pushCode() {
   codeTimer = setTimeout(() => {
     const view = document.getElementById('code-view');
     if (!view) return;
+    // A script opened from the file explorer owns the code view; the scene
+    // export only takes over when no script is open.
+    if (fileState.open) return;
+    view.dataset.editing = '';
     view.textContent = exportSceneJs();
   }, 250);
 }
@@ -407,7 +413,7 @@ function exportSceneJs() {
     if (mesh) {
       const geo = { box: 'BoxGeometry(1,1,1)', sphere: 'SphereGeometry(0.5,32,16)', plane: 'PlaneGeometry(1,1)', cylinder: 'CylinderGeometry(0.5,0.5,1,24)' }[mesh.fields.mesh] || 'BoxGeometry(1,1,1)';
       lines.push(`// ${e.name} (${e.id})`);
-      lines.push(`const ${v} = new THREE.Mesh(new THREE.${geo}, new THREE.MeshStandardMaterial({ color: '${mesh.fields.color || '#88aaff'}' }));`);
+      lines.push(`const ${v} = new THREE.Mesh(new THREE.${geo}, new THREE.MeshStandardMaterial({ color: '${mesh.fields.color || '#c9c9c9'}' }));`);
     } else if (light) {
       lines.push(`// ${e.name} (${e.id})`);
       lines.push(`const ${v} = new THREE.DirectionalLight('${light.fields.color}', ${Number(light.fields.intensity) || 1});`);
@@ -447,6 +453,170 @@ function toast(msg) {
   el.classList.remove('hidden');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.add('hidden'), 1800);
+}
+
+// ---- file explorer ----------------------------------------------------------------
+// The left column is a project file explorer. Scripts live in doc.files and
+// are editable in the code tab; scene/ui/assets are virtual entries that map
+// to workspaces.
+
+const FILE_KIND = {
+  scene: { icon: 'S', label: '场景', ws: 'scene' },
+  ui: { icon: 'U', label: 'UI', ws: 'ui' },
+  assets: { icon: 'A', label: '资源', ws: 'assets' },
+  script: { icon: 'J', label: '脚本', ws: 'assets' }
+};
+
+const defaultFiles = [
+  { path: 'scene/main.scene', kind: 'scene' },
+  { path: 'ui/hud.ui', kind: 'ui' },
+  { path: 'assets/', kind: 'assets' }
+];
+
+function ensureFiles() {
+  if (!doc.files) doc.files = new Map();
+  if (doc.files.size === 0) {
+    for (const f of defaultFiles) doc.files.set(f.path, { path: f.path, kind: f.kind, content: '' });
+    // A starter script so the explorer is not empty on first launch.
+    doc.files.set('scripts/player.js', { path: 'scripts/player.js', kind: 'script', content: starterScript() });
+  }
+  if (!state.openFile) state.openFile = 'scripts/player.js';
+}
+
+function starterScript() {
+  return [
+    '// LoomWeave script. Attach to an entity via a Script component.',
+    '// The editor exports this file as-is; it runs in the browser.',
+    '',
+    'export default function player({ entity, THREE, scene, dt }) {',
+    '  // Called every frame while previewing. Mutate the Three.js object:',
+    '  // obj.rotation.y += dt;',
+    '}',
+    ''
+  ].join('\n');
+}
+
+const fileState = { open: null };
+
+function fileKindOf(path) {
+  const f = doc.files?.get(path);
+  if (f?.kind) return f.kind;
+  if (/\.(scene)$/i.test(path)) return 'scene';
+  if (/\.(ui)$/i.test(path)) return 'ui';
+  if (/\.(js|mjs|ts)$/i.test(path)) return 'script';
+  return 'assets';
+}
+
+function renderFiles() {
+  ensureFiles();
+  const root = document.getElementById('file-tree');
+  root.innerHTML = '';
+  const groups = new Map(); // top folder -> entries
+  for (const f of doc.files.values()) {
+    const top = f.path.includes('/') ? f.path.split('/')[0] : '/';
+    if (!groups.has(top)) groups.set(top, []);
+    groups.get(top).push(f);
+  }
+  for (const [top, list] of [...groups.entries()].sort()) {
+    const g = document.createElement('div');
+    g.className = 'file-group';
+    g.textContent = top === '/' ? '项目' : top;
+    root.appendChild(g);
+    for (const f of list.sort((a, b) => a.path.localeCompare(b.path))) {
+      const kind = fileKindOf(f.path);
+      const meta = FILE_KIND[kind] || FILE_KIND.assets;
+      const div = document.createElement('div');
+      div.className = 'file-item' + (fileState.open === f.path ? ' selected' : '');
+      div.dataset.path = f.path;
+      div.innerHTML = `<span class="ficon">${meta.icon}</span><span class="fname" title="${escapeHtml(f.path)}">${escapeHtml(f.path.split('/').pop() || f.path)}</span>`;
+      if (kind === 'script') {
+        const del = document.createElement('button');
+        del.className = 'fdel';
+        del.title = '删除文件';
+        del.textContent = 'x';
+        del.addEventListener('click', (ev) => { ev.stopPropagation(); removeFile(f.path); });
+        div.appendChild(del);
+        div.addEventListener('click', () => openFile(f.path));
+      } else {
+        div.addEventListener('click', () => switchWorkspace(meta.ws, { fromFile: true }));
+      }
+      root.appendChild(div);
+    }
+  }
+}
+
+function openFile(path) {
+  const f = doc.files?.get(path);
+  if (!f) return;
+  fileState.open = path;
+  document.querySelector('[data-tab="code"]').click();
+  const view = document.getElementById('code-view');
+  view.textContent = f.content || '';
+  view.dataset.editing = path;
+  renderFiles();
+  log(`打开 ${path}`, 'ok');
+}
+
+function newFile() {
+  ensureFiles();
+  let n = 1;
+  let path;
+  do { path = `scripts/untitled-${n++}.js`; } while (doc.files.has(path));
+  doc.files.set(path, { path, kind: 'script', content: starterScript() });
+  doc.revision++;
+  renderFiles();
+  openFile(path);
+  log(`新建 ${path}`, 'ok');
+}
+
+function removeFile(path) {
+  if (!doc.files.has(path)) return;
+  doc.files.delete(path);
+  if (fileState.open === path) fileState.open = null;
+  doc.revision++;
+  renderFiles();
+  log(`删除 ${path}`);
+}
+
+// Code tab: make the export view editable when a script is open, and save on
+// Ctrl+S / blur back into doc.files.
+function wireCodeEditing() {
+  const view = document.getElementById('code-view');
+  view.setAttribute('contenteditable', 'true');
+  view.setAttribute('spellcheck', 'false');
+  view.addEventListener('blur', () => saveOpenFile(view));
+  view.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveOpenFile(view); }
+  });
+}
+
+function saveOpenFile(view) {
+  const path = view.dataset.editing;
+  if (!path || !doc.files?.has(path)) return;
+  doc.files.get(path).content = view.innerText;
+  log(`已保存 ${path}`, 'ok');
+}
+
+// ---- workspaces -----------------------------------------------------------------------
+// scene: world + ui editing (the viewport). ui: 2D UI designer. assets: files.
+
+function switchWorkspace(ws, { fromFile = false } = {}) {
+  if (!['scene', 'ui', 'assets'].includes(ws)) return false;
+  state.workspace = ws;
+  document.querySelectorAll('#workspace-seg button').forEach((b) => b.classList.toggle('active', b.dataset.ws === ws));
+  if (ws === 'ui') {
+    if (state.vp !== '2d') document.querySelector('#vp-seg [data-vp="2d"]').click();
+    if (state.layerVisible.ui === false) { state.layerVisible.ui = true; document.getElementById('layer-ui').checked = true; rebuildViews(); }
+  } else if (ws === 'scene') {
+    if (state.vp !== '3d') document.querySelector('#vp-seg [data-vp="3d"]').click();
+  } else if (ws === 'assets') {
+    // Assets workspace = open the file explorer's first script in the code tab.
+    const first = [...(doc.files?.values() || [])].find((f) => f.kind === 'script');
+    if (first) openFile(first.path);
+    else if (!fromFile) toast('没有脚本文件');
+  }
+  log(`工作空间: ${ws}`, 'ok');
+  return true;
 }
 
 // ---- AI bridge + pending drawer --------------------------------------------------------
@@ -500,6 +670,35 @@ const bridge = new Bridge({
       return;
     }
     if (msg.type === 'ack') return; // hub -> mcp only; editor never receives
+    if (msg.type === 'switchWorkspace') {
+      const ok = switchWorkspace(msg.payload?.workspace);
+      if (rid) bridge.ack(rid, { ok, workspace: state.workspace, doc: doc.serialize() });
+      return;
+    }
+    if (msg.type === 'listFiles') {
+      ensureFiles();
+      const files = [...doc.files.values()].map((f) => ({ path: f.path, kind: f.kind }));
+      if (rid) bridge.ack(rid, { ok: true, files });
+      return;
+    }
+    if (msg.type === 'readFile') {
+      const f = doc.files?.get(msg.payload?.path);
+      if (rid) bridge.ack(rid, f ? { ok: true, path: f.path, content: f.content } : { ok: false, error: 'file not found' });
+      return;
+    }
+    if (msg.type === 'writeFile') {
+      const p = msg.payload || {};
+      if (!p?.path) { if (rid) bridge.ack(rid, { ok: false, error: 'path required' }); return; }
+      ensureFiles();
+      const existed = doc.files.has(p.path);
+      doc.files.set(p.path, { path: p.path, kind: fileKindOf(p.path), content: String(p.content ?? '') });
+      doc.revision++;
+      renderFiles();
+      if (fileState.open === p.path) openFile(p.path);
+      log(`${existed ? 'AI 修改' : 'AI 新建'} ${p.path}`, 'ai');
+      if (rid) bridge.ack(rid, { ok: true, path: p.path, created: !existed });
+      return;
+    }
   }
 });
 
@@ -596,6 +795,11 @@ document.getElementById('btn-export').onclick = () => {
 document.getElementById('layer-world').onchange = (e) => { state.layerVisible.world = e.target.checked; rebuildViews(); };
 document.getElementById('layer-ui').onchange = (e) => { state.layerVisible.ui = e.target.checked; rebuildViews(); };
 
+document.querySelectorAll('#workspace-seg button').forEach((b) => {
+  b.addEventListener('click', () => switchWorkspace(b.dataset.ws));
+});
+document.getElementById('btn-new-file').onclick = () => newFile();
+
 document.querySelectorAll('.tabs button').forEach((b) => {
   b.addEventListener('click', () => {
     document.querySelectorAll('.tabs button').forEach((x) => x.classList.toggle('active', x === b));
@@ -669,15 +873,17 @@ function loop() {
 
 // Seed scene so the first launch is not an empty void.
 const floor = doc.addEntity({ name: 'Floor', layer: 'world' });
-doc.addComponent(floor.id, 'MeshRenderer', { mesh: 'box', color: '#2a3140' });
+doc.addComponent(floor.id, 'MeshRenderer', { mesh: 'box', color: '#262626' });
 doc.setTransform(floor.id, 'scale', [14, 0.2, 14]);
 doc.setTransform(floor.id, 'position', [0, -0.1, 0]);
 const hero = doc.addEntity({ name: 'Hero', layer: 'world' });
-doc.addComponent(hero.id, 'MeshRenderer', { mesh: 'box', color: '#88aaff' });
+doc.addComponent(hero.id, 'MeshRenderer', { mesh: 'box', color: '#c9c9c9' });
 doc.setTransform(hero.id, 'position', [0, 1, 0]);
 
 rebuildViews();
 renderTree();
+renderFiles();
+wireCodeEditing();
 pushCode();
 loop();
 log('LoomWeave 已启动', 'ok');
@@ -742,7 +948,41 @@ if (new URLSearchParams(location.search).has('selftest')) {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'e' }));
       r.checks.hotkeyWorks = state.gizmo === 'rotate';
 
-      r.ok = Object.entries(r.checks).every(([k, v]) => k === 'fps' ? true : (typeof v === 'boolean' ? v : true));
+      // Functional: layout - hierarchy sits in the right column above the
+      // inspector; file explorer is the left column.
+      const hier = document.getElementById('hierarchy').getBoundingClientRect();
+      const insp = document.getElementById('inspector').getBoundingClientRect();
+      const files = document.getElementById('files').getBoundingClientRect();
+      const vp = document.getElementById('viewport-wrap').getBoundingClientRect();
+      r.checks.layoutHierarchyAboveInspector = hier.bottom <= insp.top + 1 && hier.left === insp.left;
+      r.checks.layoutFilesLeftOfViewport = files.right <= vp.left + 1;
+
+      // Functional: file explorer lists files and a script opens in the code tab.
+      r.checks.fileExplorerRenders = document.querySelectorAll('#file-tree .file-item').length >= 2;
+      const firstScript = [...doc.files.values()].find((f) => f.kind === 'script');
+      openFile(firstScript.path);
+      r.checks.fileOpenWorks = document.getElementById('code-view').dataset.editing === firstScript.path
+        && document.getElementById('code-view').textContent.includes('export default');
+      const filesBefore = doc.files.size;
+      newFile();
+      r.checks.fileCreateWorks = doc.files.size === filesBefore + 1 && document.querySelector(`.file-item[data-path="${fileState.open}"]`) !== null;
+      removeFile(fileState.open);
+      r.checks.fileDeleteWorks = doc.files.size === filesBefore;
+
+      // Functional: workspace switcher (AI-controllable) drives viewport mode.
+      switchWorkspace('ui');
+      r.checks.workspaceUiSwitchesTo2d = state.workspace === 'ui' && state.vp === '2d';
+      switchWorkspace('scene');
+      r.checks.workspaceSceneSwitchesTo3d = state.workspace === 'scene' && state.vp === '3d'
+        && document.querySelector('#workspace-seg [data-ws="scene"]').classList.contains('active');
+
+      // Visual: black theme - no blue cast in surfaces.
+      const bg = getComputedStyle(document.body).backgroundColor;
+      const [r_, g_, b_] = bg.match(/\d+/g).map(Number);
+      r.checks.themeIsNeutralBlack = Math.max(r_, g_, b_) <= 0x12 && Math.abs(r_ - b_) <= 2;
+      r.checks.themeAccent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
+
+      r.ok = Object.entries(r.checks).every(([k, v]) => ['fps', 'themeAccent', 'canvas'].includes(k) ? true : (typeof v === 'boolean' ? v : true));
       console.log('SELFTEST ' + JSON.stringify(r));
     } catch (err) {
       console.log('SELFTEST ' + JSON.stringify({ ok: false, error: String(err && err.stack || err) }));

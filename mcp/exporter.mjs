@@ -49,7 +49,7 @@ export function exportSceneJs(doc) {
     lines.push(`// ${e.name} (${e.id})`);
     if (mesh) {
       const geo = GEOMETRY[mesh.fields.mesh] || GEOMETRY.box;
-      lines.push(`const ${v} = new THREE.Mesh(new THREE.${geo}, new THREE.MeshStandardMaterial({ color: 0x88aaff }));`);
+      lines.push(`const ${v} = new THREE.Mesh(new THREE.${geo}, new THREE.MeshStandardMaterial({ color: 0xc9c9c9 }));`);
       lines.push(`${v}.position.set(${e.transform.position.join(', ')});`);
       lines.push(`${v}.rotation.set(${e.transform.rotation.join(', ')});`);
       lines.push(`${v}.scale.set(${e.transform.scale.join(', ')});`);

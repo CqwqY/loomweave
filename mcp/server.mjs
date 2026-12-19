@@ -58,13 +58,24 @@ function connectEditor() {
 
 function sendToEditor(type, payload) {
   return new Promise((resolve) => {
-    if (!ws || ws.readyState !== 1) return resolve({ ok: false, error: 'editor not connected (open the LoomWeave app)' });
-    const requestId = `req_${++seq}`;
-    pendingReplies.set(requestId, resolve);
-    ws.send(JSON.stringify({ type, payload, requestId }));
-    setTimeout(() => {
-      if (pendingReplies.has(requestId)) { pendingReplies.delete(requestId); resolve({ ok: false, error: 'editor timeout' }); }
-    }, 6000).unref?.();
+    const start = () => {
+      if (!ws || ws.readyState !== 1) return resolve({ ok: false, error: 'editor not connected (open the LoomWeave app)' });
+      const requestId = `req_${++seq}`;
+      pendingReplies.set(requestId, resolve);
+      ws.send(JSON.stringify({ type, payload, requestId }));
+      setTimeout(() => {
+        if (pendingReplies.has(requestId)) { pendingReplies.delete(requestId); resolve({ ok: false, error: 'editor timeout' }); }
+      }, 6000).unref?.();
+    };
+    // Give the hub link a brief moment to finish opening so the first tool
+    // call right after startup does not fail on a half-open socket.
+    if (ws && ws.readyState === 0) {
+      const t = setTimeout(() => start(), 400);
+      t.unref?.();
+      ws.addEventListener('open', () => { clearTimeout(t); start(); }, { once: true });
+      return;
+    }
+    start();
   });
 }
 
@@ -127,6 +138,34 @@ const TOOLS = [
     name: 'loomweave_export_code',
     description: 'Export the current scene as a runnable Three.js project (HTML + JS). Returns the generated source.',
     inputSchema: { type: 'object', properties: {} }
+  },
+  {
+    name: 'loomweave_switch_workspace',
+    description: 'Switch the editor workspace: "scene" (3D world editing), "ui" (2D UI designer) or "assets" (project files / scripts).',
+    inputSchema: {
+      type: 'object',
+      required: ['workspace'],
+      properties: { workspace: { type: 'string', enum: ['scene', 'ui', 'assets'] } }
+    }
+  },
+  {
+    name: 'loomweave_list_files',
+    description: 'List project files in the editor file explorer (scripts, scene, ui, assets).',
+    inputSchema: { type: 'object', properties: {} }
+  },
+  {
+    name: 'loomweave_read_file',
+    description: 'Read a project file by path (e.g. scripts/player.js).',
+    inputSchema: { type: 'object', required: ['path'], properties: { path: { type: 'string' } } }
+  },
+  {
+    name: 'loomweave_write_file',
+    description: 'Create or overwrite a project file. Scripts are editable by the human in the code tab. Lands immediately (not pending).',
+    inputSchema: {
+      type: 'object',
+      required: ['path', 'content'],
+      properties: { path: { type: 'string' }, content: { type: 'string' } }
+    }
   }
 ];
 
@@ -200,6 +239,32 @@ async function handle(msg) {
         case 'loomweave_list_components': text = JSON.stringify(listComponents(), null, 2); break;
         case 'loomweave_list_pending': text = JSON.stringify({ pending: doc.pendingIds() }, null, 2); break;
         case 'loomweave_export_code': text = exportCode(); break;
+        case 'loomweave_switch_workspace': {
+          const r = await sendToEditor('switchWorkspace', { workspace: args.workspace });
+          if (r.doc) doc.load(r.doc);
+          if (!r.ok) { isError = true; text = JSON.stringify({ ok: false, error: r.error }, null, 2); }
+          else text = JSON.stringify({ ok: true, workspace: r.workspace }, null, 2);
+          break;
+        }
+        case 'loomweave_list_files': {
+          const r = await sendToEditor('listFiles', {});
+          if (!r.ok) { isError = true; text = JSON.stringify({ ok: false, error: r.error }, null, 2); }
+          else text = JSON.stringify({ files: r.files }, null, 2);
+          break;
+        }
+        case 'loomweave_read_file': {
+          const r = await sendToEditor('readFile', { path: args.path });
+          if (!r.ok) { isError = true; text = JSON.stringify({ ok: false, error: r.error || 'file not found' }, null, 2); }
+          else text = r.content;
+          break;
+        }
+        case 'loomweave_write_file': {
+          const r = await sendToEditor('writeFile', { path: args.path, content: args.content });
+          if (r.doc) doc.load(r.doc);
+          if (!r.ok) { isError = true; text = JSON.stringify({ ok: false, error: r.error }, null, 2); }
+          else text = JSON.stringify({ ok: true, path: r.path, created: r.created }, null, 2);
+          break;
+        }
         default:
           return reply(msg.id, { error: { code: -32601, message: `Unknown tool: ${name}` } });
       }

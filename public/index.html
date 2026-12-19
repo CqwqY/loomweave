@@ -15,6 +15,11 @@
       <span id="project-name" class="muted">未命名项目</span>
     </div>
     <div class="tb-center">
+      <div class="seg" id="workspace-seg" title="工作空间 (AI 可切换)">
+        <button data-ws="scene" class="active">场景</button>
+        <button data-ws="ui">UI</button>
+        <button data-ws="assets">资源</button>
+      </div>
       <div class="seg" id="mode-seg">
         <button data-mode="edit" class="active" title="编辑模式">编辑</button>
         <button data-mode="preview" title="预览模式 (Play)">预览</button>
@@ -44,18 +49,14 @@
   </header>
 
   <main id="workspace">
-    <aside id="hierarchy" class="panel">
+    <aside id="files" class="panel">
       <div class="panel-header">
-        <span>层级</span>
+        <span>文件</span>
         <span class="panel-tools">
-          <button id="btn-add-entity" title="添加实体">+</button>
+          <button id="btn-new-file" title="新建文件">+</button>
         </span>
       </div>
-      <div class="layer-toggle">
-        <label><input type="checkbox" id="layer-world" checked /> 世界层</label>
-        <label><input type="checkbox" id="layer-ui" checked /> UI 层</label>
-      </div>
-      <div id="tree" class="tree"></div>
+      <div id="file-tree" class="file-tree"></div>
     </aside>
 
     <section id="viewport-wrap">
@@ -68,15 +69,30 @@
       <div id="toast" class="toast hidden"></div>
     </section>
 
-    <aside id="inspector" class="panel">
-      <div class="panel-header">
-        <span>检查器</span>
-        <span class="panel-tools">
-          <button id="btn-add-comp" title="添加组件">+</button>
-        </span>
+    <aside id="sidebar" class="panel">
+      <div id="hierarchy" class="side-section">
+        <div class="panel-header">
+          <span>层级</span>
+          <span class="panel-tools">
+            <button id="btn-add-entity" title="添加实体">+</button>
+          </span>
+        </div>
+        <div class="layer-toggle">
+          <label><input type="checkbox" id="layer-world" checked /> 世界层</label>
+          <label><input type="checkbox" id="layer-ui" checked /> UI 层</label>
+        </div>
+        <div id="tree" class="tree"></div>
       </div>
-      <div id="insp-body" class="insp-body">
-        <p class="empty">选中一个节点以编辑属性</p>
+      <div id="inspector" class="side-section">
+        <div class="panel-header">
+          <span>检查器</span>
+          <span class="panel-tools">
+            <button id="btn-add-comp" title="添加组件">+</button>
+          </span>
+        </div>
+        <div id="insp-body" class="insp-body">
+          <p class="empty">选中一个节点以编辑属性</p>
+        </div>
       </div>
     </aside>
   </main>

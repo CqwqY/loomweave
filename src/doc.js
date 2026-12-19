@@ -313,13 +313,14 @@ export class SceneDocument {
   }
 
   serialize() {
-    const out = { entities: [], root: this.root };
+    const out = { entities: [], root: this.root, files: [] };
     for (const e of this.entities.values()) {
       out.entities.push({
         ...e,
         components: [...e.components.values()].map((c) => ({ id: c.id, type: c.type, fields: { ...c.fields }, pending: c.pending }))
       });
     }
+    if (this.files) for (const f of this.files.values()) out.files.push({ path: f.path, kind: f.kind, content: f.content });
     return out;
   }
 
@@ -335,6 +336,10 @@ export class SceneDocument {
       const entity = { ...e, components: new Map() };
       for (const c of e.components || []) entity.components.set(c.id, { ...c, fields: { ...c.fields } });
       this.entities.set(e.id, entity);
+    }
+    if (Array.isArray(data.files)) {
+      this.files = new Map();
+      for (const f of data.files) if (f?.path) this.files.set(f.path, { path: f.path, kind: f.kind || 'script', content: f.content ?? '' });
     }
     this.undo.length = 0;
     this.redo.length = 0;
