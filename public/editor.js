@@ -451,22 +451,63 @@ function toast(msg) {
 
 // ---- AI bridge + pending drawer --------------------------------------------------------
 
+// Set while applying a request that came from an MCP client, so the doc
+// listener below does not echo the resulting change back as a "human" edit.
+let applyingRemote = false;
+
+function snapshotAndBroadcast(source) {
+  bridge.send('doc', { doc: doc.serialize(), source });
+}
+
 const bridge = new Bridge({
-  onOpen: () => { setAiStatus(true); log('AIMCP 已连接', 'ok'); },
+  onOpen: () => { setAiStatus(true); log('AIMCP 已连接', 'ok'); snapshotAndBroadcast('hello'); },
   onClose: () => { setAiStatus(false); },
   onMessage: (msg) => {
+    // The hub caches documents for late joiners; a doc echo is informational.
+    if (msg.type === 'doc') return;
+    const rid = msg.requestId;
     if (msg.type === 'propose') {
-      const ids = doc.proposeNodes(msg.payload.nodes || []);
-      log(`AI 提议 ${ids.length} 个节点 (待确认)`, 'ai');
-      refreshPending();
-    } else if (msg.type === 'setField') {
+      applyingRemote = true;
+      let ids = [];
       try {
-        doc.setField(msg.payload.entityId, msg.payload.componentId, msg.payload.path, msg.payload.value, { source: 'ai', pending: true });
-        log(`AI 建议修改字段 ${msg.payload.path}`, 'ai');
-        refreshPending();
-      } catch (err) { log(String(err.message), 'err'); }
+        ids = doc.proposeNodes(msg.payload?.nodes || []);
+        log(`AI 提议 ${ids.length} 个节点 (待确认)`, 'ai');
+      } catch (err) {
+        applyingRemote = false;
+        log(String(err.message), 'err');
+        if (rid) bridge.ack(rid, { ok: false, error: String(err.message) });
+        return;
+      }
+      applyingRemote = false;
+      refreshPending();
+      if (rid) bridge.ack(rid, { ok: true, proposed: ids, doc: doc.serialize() });
+      return;
     }
+    if (msg.type === 'setField') {
+      const p = msg.payload || {};
+      applyingRemote = true;
+      try {
+        const changed = doc.setField(p.entityId, p.componentId, p.path, p.value, { source: 'ai', pending: true });
+        applyingRemote = false;
+        log(`AI 建议修改字段 ${p.path}`, 'ai');
+        refreshPending();
+        if (rid) bridge.ack(rid, { ok: true, changed, doc: doc.serialize() });
+      } catch (err) {
+        applyingRemote = false;
+        log(String(err.message), 'err');
+        if (rid) bridge.ack(rid, { ok: false, error: String(err.message) });
+      }
+      return;
+    }
+    if (msg.type === 'ack') return; // hub -> mcp only; editor never receives
   }
+});
+
+// Every human-side change is pushed to the hub so MCP clients stay current.
+doc.subscribe((evt) => {
+  if (applyingRemote) return;
+  if (evt.source === 'ai') return;
+  snapshotAndBroadcast('human');
 });
 
 function setAiStatus(on) {

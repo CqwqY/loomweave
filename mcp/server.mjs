@@ -20,43 +20,51 @@ const { exportSceneJs } = await import(pathToFileUrl(path.join(here, 'exporter.m
 
 function pathToFileUrl(p) { return new URL('file://' + p.replace(/\\/g, '/')); }
 
-const EDITOR_WS = process.env.LOOMWEAVE_EDITOR_WS || 'ws://127.0.0.1:47831';
+const EDITOR_WS = process.env.LOOMWEAVE_EDITOR_WS || `ws://127.0.0.1:${process.env.LOOMWEAVE_PORT || 47831}`;
 let doc = new SceneDocument();
 let ws = null;
 let seq = 0;
 const pendingReplies = new Map();
+let editorReady = false;
 
-// --- editor link -----------------------------------------------------------
+// --- editor link (via the in-app Hub) ---------------------------------------
+// The editor owns the live document. This process keeps a mirror that is
+// refreshed from every snapshot the hub pushes, and routes each tool call to
+// the editor, waiting for its ack before answering the AI agent.
 
 function connectEditor() {
-  // Lazy import to avoid a hard dependency when running without a WS client.
   const globalWs = globalThis.WebSocket;
   if (!globalWs) return;
+  let sock;
   try {
-    ws = new globalWs(EDITOR_WS);
+    sock = new globalWs(EDITOR_WS);
   } catch { return; }
-  ws.addEventListener('open', () => { try { ws.send(JSON.stringify({ type: 'hello', role: 'mcp' })); } catch {} });
-  ws.addEventListener('message', (ev) => {
+  ws = sock;
+  sock.addEventListener('open', () => {
+    try { sock.send(JSON.stringify({ type: 'hello', payload: { role: 'mcp' } })); } catch {}
+  });
+  sock.addEventListener('message', (ev) => {
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
-    if (msg.type === 'doc' && msg.payload?.doc) doc.load(msg.payload.doc);
-    if (msg.type === 'ack' && msg.payload?.requestId && pendingReplies.has(msg.requestId)) {
-      pendingReplies.get(msg.requestId)(msg.payload);
-      pendingReplies.delete(msg.requestId);
+    if (msg.type === 'doc' && msg.payload?.doc) { doc.load(msg.payload.doc); editorReady = true; }
+    if (msg.type === 'ack') {
+      const cb = pendingReplies.get(msg.requestId);
+      if (cb) { pendingReplies.delete(msg.requestId); cb(msg.payload || {}); }
     }
   });
-  ws.addEventListener('close', () => { ws = null; setTimeout(connectEditor, 1500); });
+  sock.addEventListener('close', () => { ws = null; editorReady = false; setTimeout(connectEditor, 1500); });
+  sock.addEventListener('error', () => { /* close follows */ });
 }
 
 function sendToEditor(type, payload) {
   return new Promise((resolve) => {
-    if (!ws || ws.readyState !== 1) return resolve({ ok: false, error: 'editor not connected' });
+    if (!ws || ws.readyState !== 1) return resolve({ ok: false, error: 'editor not connected (open the LoomWeave app)' });
     const requestId = `req_${++seq}`;
     pendingReplies.set(requestId, resolve);
-    ws.send(JSON.stringify({ type, payload: { ...payload, requestId } }));
+    ws.send(JSON.stringify({ type, payload, requestId }));
     setTimeout(() => {
-      if (pendingReplies.has(requestId)) { pendingReplies.delete(requestId); resolve({ ok: false, error: 'timeout' }); }
-    }, 5000);
+      if (pendingReplies.has(requestId)) { pendingReplies.delete(requestId); resolve({ ok: false, error: 'editor timeout' }); }
+    }, 6000).unref?.();
   });
 }
 
@@ -146,7 +154,7 @@ function reply(id, result) {
   process.stdout.write(JSON.stringify(msg) + '\n');
 }
 
-function handle(msg) {
+async function handle(msg) {
   if (msg.method === 'initialize') {
     return reply(msg.id, {
       protocolVersion: '2024-11-05',
@@ -159,19 +167,34 @@ function handle(msg) {
     const name = msg.params?.name;
     const args = msg.params?.arguments || {};
     let text = '';
+    let isError = false;
     try {
       switch (name) {
         case 'loomweave_get_scene': text = JSON.stringify(doc.serialize(), null, 2); break;
         case 'loomweave_propose_nodes': {
-          const ids = doc.proposeNodes(args.nodes || [], { source: 'ai' });
-          sendToEditor('propose', { nodes: args.nodes || [] }).catch(() => {});
-          text = JSON.stringify({ proposed: ids, note: 'Pending human acceptance in the editor.' }, null, 2);
+          // Authoritative path: the editor applies the proposal and returns
+          // its fresh document. We only mirror what the editor confirmed.
+          const r = await sendToEditor('propose', { nodes: args.nodes || [] });
+          if (r.doc) doc.load(r.doc);
+          if (!r.ok) {
+            isError = true;
+            text = JSON.stringify({ ok: false, error: r.error, note: 'Open the LoomWeave editor so AI proposals can be reviewed.' }, null, 2);
+          } else {
+            text = JSON.stringify({ proposed: r.proposed || [], pending: doc.pendingIds(), note: 'Landed in the editor as pending; a human must accept it.' }, null, 2);
+          }
           break;
         }
         case 'loomweave_set_field': {
-          doc.setField(args.entityId, args.componentId, args.path, args.value, { source: 'ai', pending: true });
-          sendToEditor('setField', args).catch(() => {});
-          text = JSON.stringify({ ok: true, note: 'Pending human acceptance.' });
+          const r = await sendToEditor('setField', {
+            entityId: args.entityId, componentId: args.componentId, path: args.path, value: args.value
+          });
+          if (r.doc) doc.load(r.doc);
+          if (!r.ok) {
+            isError = true;
+            text = JSON.stringify({ ok: false, error: r.error }, null, 2);
+          } else {
+            text = JSON.stringify({ ok: true, changed: r.changed !== false, note: 'Pending human acceptance.' }, null, 2);
+          }
           break;
         }
         case 'loomweave_list_components': text = JSON.stringify(listComponents(), null, 2); break;
@@ -181,9 +204,10 @@ function handle(msg) {
           return reply(msg.id, { error: { code: -32601, message: `Unknown tool: ${name}` } });
       }
     } catch (err) {
-      return reply(msg.id, { error: { code: -32000, message: String(err?.message || err) } });
+      isError = true;
+      text = String(err?.message || err);
     }
-    return reply(msg.id, { content: [{ type: 'text', text }], isError: false });
+    return reply(msg.id, { content: [{ type: 'text', text }], isError });
   }
   if (msg.id !== undefined) return reply(msg.id, {});
 }
