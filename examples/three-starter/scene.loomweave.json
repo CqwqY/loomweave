@@ -1,0 +1,23 @@
+{
+  "root": { "world": ["ent_floor", "ent_hero", "ent_ring"], "ui": [] },
+  "entities": [
+    {
+      "id": "ent_floor", "name": "Floor", "layer": "world", "parent": null, "pending": false, "children": [],
+      "transform": { "position": [0, -0.1, 0], "rotation": [0, 0, 0], "scale": [14, 0.2, 14] },
+      "components": [{ "id": "cmp_floor_mesh", "type": "MeshRenderer", "pending": false, "fields": { "mesh": "box", "color": "#262626", "castShadow": false, "receiveShadow": true } }]
+    },
+    {
+      "id": "ent_hero", "name": "Hero", "layer": "world", "parent": null, "pending": false, "children": [],
+      "transform": { "position": [0, 1, 0], "rotation": [0, 0, 0], "scale": [1, 1, 1] },
+      "components": [
+        { "id": "cmp_hero_mesh", "type": "MeshRenderer", "pending": false, "fields": { "mesh": "box", "color": "#c9c9c9", "castShadow": true, "receiveShadow": false } },
+        { "id": "cmp_hero_script", "type": "Script", "pending": false, "fields": { "script": "scripts/orbit.js", "vars": "{}" } }
+      ]
+    },
+    {
+      "id": "ent_ring", "name": "Ring", "layer": "world", "parent": null, "pending": false, "children": [],
+      "transform": { "position": [3, 0.5, -2], "rotation": [0, 0, 0], "scale": [1, 1, 1] },
+      "components": [{ "id": "cmp_ring_mesh", "type": "MeshRenderer", "pending": false, "fields": { "mesh": "sphere", "color": "#e8b04a", "castShadow": true, "receiveShadow": false } }]
+    }
+  ]
+}

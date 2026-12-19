@@ -1,7 +1,7 @@
 {
   "name": "loomweave",
   "productName": "LoomWeave",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Human-AI collaborative Three.js game/web editor: visual viewport tuning on one side, AIMCP agent code generation on the other, human-confirm-first conflict resolution, full code ownership.",
   "license": "MIT",
   "author": "Cai",
@@ -35,6 +35,7 @@
     "files": [
       "electron/**/*",
       "public/**/*",
+      "examples/**/*",
       "package.json"
     ],
     "win": {

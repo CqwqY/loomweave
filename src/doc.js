@@ -64,7 +64,9 @@ export class SceneDocument {
     } else {
       this.root[layer === 'ui' ? 'ui' : 'world'].push(id);
     }
-    if (!pending) this._pushUndo({ type: 'addEntity', id });
+    // Pending (AI-proposed) entities are undoable too: the proposal itself
+    // is an action the human may want to take back.
+    this._pushUndo({ type: 'addEntity', id });
     this._emit({ type: 'addEntity', id });
     return entity;
   }
@@ -72,17 +74,32 @@ export class SceneDocument {
   removeEntity(id) {
     const e = this.entities.get(id);
     if (!e) return false;
-    for (const c of [...e.children]) this.removeEntity(c);
+    // Removing a parent removes its subtree. Make that one undo step so a
+    // single undo brings back the whole subtree, not just the root.
+    const subtree = e.children.length > 0;
+    const opened = subtree && !this._explicitAction;
+    if (opened) this.beginAction('removeTree');
+    this._removeOne(e);
+    if (opened) this.endAction();
+    return true;
+  }
+
+  _removeOne(e) {
+    for (const cid of [...e.children]) {
+      const c = this.entities.get(cid);
+      if (c) this._removeOne(c);
+    }
+    const id = e.id;
     if (e.parent && this.entities.has(e.parent)) {
       const p = this.entities.get(e.parent);
       p.children = p.children.filter((x) => x !== id);
     } else {
-      this.root[e.layer === 'ui' ? 'ui' : 'world'] = this.root[e.layer === 'ui' ? 'ui' : 'world'].filter((x) => x !== id);
+      const k = e.layer === 'ui' ? 'ui' : 'world';
+      this.root[k] = this.root[k].filter((x) => x !== id);
     }
     this.entities.delete(id);
     this._pushUndo({ type: 'removeEntity', snapshot: e });
     this._emit({ type: 'removeEntity', id });
-    return true;
   }
 
   addComponent(entityId, type, values = {}) {
@@ -100,20 +117,83 @@ export class SceneDocument {
   setField(entityId, componentId, path, value, { source = 'human', pending = false } = {}) {
     const e = this.entities.get(entityId);
     if (!e) throw new Error(`entity not found: ${entityId}`);
-    let target, key;
+    let target, comp = null;
     if (componentId === 'transform') {
-      target = e.transform; key = path;
+      target = e.transform;
     } else {
-      const c = e.components.get(componentId);
-      if (!c) throw new Error(`component not found: ${componentId}`);
-      target = c.fields; key = path;
-      c.pending = pending;
+      comp = e.components.get(componentId);
+      if (!comp) throw new Error(`component not found: ${componentId}`);
+      target = comp.fields;
     }
-    const prev = target[key];
-    if (prev === value) return false;
-    target[key] = value;
-    this._pushUndo({ type: 'setField', entityId, componentId, path, prev, value, source });
+    const isAi = source === 'ai' || pending;
+
+    if (isAi) {
+      // AI never writes the live value. The suggestion is stored beside the
+      // field and only becomes real when a human accepts it. This is what
+      // makes "human edits win" hold in every ordering, and gives the human
+      // a rejectable per-field proposal.
+      const bag = comp ? (comp.suggestions ??= {}) : (e.suggestions ??= {});
+      const prevSuggestion = bag[path];
+      if (prevSuggestion === value) return false;
+      bag[path] = value;
+      this._pushUndo({ type: 'suggestField', entityId, componentId, path, value, prevSuggestion });
+      this._emit({ type: 'suggestField', entityId, componentId, path, value, source });
+      return true;
+    }
+
+    // Human write: the real value changes and any AI suggestion on this
+    // field is consumed -- the human's decision is final.
+    const hadSuggestion = this._clearSuggestion(e, comp, path);
+    const prev = target[path];
+    if (prev === value && !hadSuggestion) return false;
+    target[path] = value;
+    this._pushUndo({ type: 'setField', entityId, componentId, path, prev, value, source, clearedSuggestion: hadSuggestion || undefined });
     this._emit({ type: 'setField', entityId, componentId, path, value, prev, source });
+    return true;
+  }
+
+  _getSuggestion(e, comp, path) {
+    return comp ? comp.suggestions?.[path] : e.suggestions?.[path];
+  }
+
+  _clearSuggestion(e, comp, path) {
+    const bag = comp ? comp.suggestions : e.suggestions;
+    if (!bag || !(path in bag)) return undefined;
+    const v = bag[path];
+    delete bag[path];
+    if (Object.keys(bag).length === 0) {
+      if (comp) delete comp.suggestions; else delete e.suggestions;
+    }
+    return v;
+  }
+
+  // Accept an AI suggestion on one field: it becomes the live value.
+  acceptSuggestion(entityId, componentId, path) {
+    const e = this.entities.get(entityId);
+    if (!e) return false;
+    const comp = componentId === 'transform' ? null : e.components.get(componentId);
+    if (componentId !== 'transform' && !comp) return false;
+    const v = this._getSuggestion(e, comp, path);
+    if (v === undefined) return false;
+    const target = comp ? comp.fields : e.transform;
+    this._pushUndo({ type: 'acceptSuggestion', entityId, componentId, path, prev: target[path], value: v });
+    target[path] = v;
+    this._clearSuggestion(e, comp, path);
+    this._emit({ type: 'acceptSuggestion', entityId, componentId, path, value: v });
+    return true;
+  }
+
+  // Reject an AI suggestion on one field: drop it, keep the live value.
+  rejectSuggestion(entityId, componentId, path) {
+    const e = this.entities.get(entityId);
+    if (!e) return false;
+    const comp = componentId === 'transform' ? null : e.components.get(componentId);
+    if (componentId !== 'transform' && !comp) return false;
+    const v = this._getSuggestion(e, comp, path);
+    if (v === undefined) return false;
+    this._pushUndo({ type: 'rejectSuggestion', entityId, componentId, path, value: v });
+    this._clearSuggestion(e, comp, path);
+    this._emit({ type: 'rejectSuggestion', entityId, componentId, path });
     return true;
   }
 
@@ -122,33 +202,61 @@ export class SceneDocument {
   }
 
   // AI proposes a batch of node descriptions; they land as pending and are
-  // invisible to the viewport until a human accepts them.
+  // invisible to the viewport until a human accepts them. The batch is
+  // atomic: if any node fails, nothing from the batch stays behind.
   proposeNodes(nodes, { source = 'ai' } = {}) {
-    const ids = [];
-    for (const n of nodes) {
-      const e = this.addEntity({ name: n.name, layer: n.layer || 'world', parent: n.parent ?? null, pending: true });
-      ids.push(e.id);
-      if (n.transform) for (const [k, v] of Object.entries(n.transform)) this.setField(e.id, 'transform', k, v, { source, pending: true });
-      if (n.components) for (const [type, values] of Object.entries(n.components || {})) this.addComponent(e.id, type, values);
+    this.beginAction('propose');
+    try {
+      const ids = [];
+      for (const n of nodes) {
+        const e = this.addEntity({ name: n.name, layer: n.layer || 'world', parent: n.parent ?? null, pending: true });
+        ids.push(e.id);
+        if (n.transform) for (const [k, v] of Object.entries(n.transform)) this.setField(e.id, 'transform', k, v, { source, pending: true });
+        if (n.components) for (const [type, values] of Object.entries(n.components || {})) this.addComponent(e.id, type, values);
+      }
+      this.endAction();
+      return ids;
+    } catch (err) {
+      this.endAction();
+      this.undoLast();
+      throw err;
     }
-    return ids;
+  }
+
+  // An entity is "pending" if the AI created it, or if any of its fields has
+  // an AI suggestion waiting for a human decision.
+  hasSuggestions(e) {
+    if (e.suggestions && Object.keys(e.suggestions).length) return true;
+    for (const c of e.components.values()) if (c.suggestions && Object.keys(c.suggestions).length) return true;
+    return false;
   }
 
   acceptPending(entityId) {
     const e = this.entities.get(entityId);
     if (!e) return false;
+    const hadSuggestion = this.hasSuggestions(e);
+    if (!e.pending && !hadSuggestion) return false;
+    this._pushUndo({ type: 'acceptPending', entityId, wasPending: e.pending, hadSuggestion });
     e.pending = false;
     for (const c of e.components.values()) c.pending = false;
-    this._pushUndo({ type: 'acceptPending', entityId });
+    // Accepting the entity also accepts every field suggestion on it.
+    if (hadSuggestion) {
+      if (e.suggestions) for (const k of Object.keys(e.suggestions)) this.acceptSuggestion(entityId, 'transform', k);
+      for (const c of e.components.values()) if (c.suggestions) for (const k of Object.keys(c.suggestions)) this.acceptSuggestion(entityId, c.id, k);
+    }
     this._emit({ type: 'acceptPending', entityId });
     return true;
   }
 
   rejectPending(entityId) {
     const e = this.entities.get(entityId);
-    if (!e || !e.pending) return false;
-    this.removeEntity(entityId);
-    return true;
+    if (!e) return false;
+    if (e.pending) { this.removeEntity(entityId); return true; }
+    // Entity itself is human-owned; only its field suggestions are rejected.
+    let any = false;
+    if (e.suggestions) for (const k of Object.keys(e.suggestions)) any = this.rejectSuggestion(entityId, 'transform', k) || any;
+    for (const c of e.components.values()) if (c.suggestions) for (const k of Object.keys(c.suggestions)) any = this.rejectSuggestion(entityId, c.id, k) || any;
+    return any;
   }
 
   // Every top-level mutation opens its own action unless an explicit action is
@@ -235,11 +343,54 @@ export class SceneDocument {
     return group;
   }
 
+  _bag(entityId, componentId, create = false) {
+    const e = this.entities.get(entityId);
+    if (!e) return null;
+    if (componentId === 'transform') {
+      if (create) e.suggestions ??= {};
+      return e.suggestions || null;
+    }
+    const c = e.components.get(componentId);
+    if (!c) return null;
+    if (create) c.suggestions ??= {};
+    return c.suggestions || null;
+  }
+
   _invert(entry) {
     switch (entry.type) {
-      case 'setField':
+      case 'setField': {
+        // Restore the cleared AI suggestion first, then the previous value.
+        if (entry.clearedSuggestion !== undefined) {
+          const b = this._bag(entry.entityId, entry.componentId, true);
+          if (b) b[entry.path] = entry.clearedSuggestion;
+        }
         this._writeField(entry.entityId, entry.componentId, entry.path, entry.prev);
         break;
+      }
+      case 'suggestField': {
+        const b = this._bag(entry.entityId, entry.componentId, true);
+        if (b) {
+          if (entry.prevSuggestion === undefined) delete b[entry.path]; else b[entry.path] = entry.prevSuggestion;
+          // Drop the bag when it is empty so "has suggestions" stays exact.
+          const e = this.entities.get(entry.entityId);
+          const c = entry.componentId === 'transform' ? null : e?.components.get(entry.componentId);
+          if (b === e?.suggestions && !Object.keys(b).length) delete e.suggestions;
+          if (c && b === c.suggestions && !Object.keys(b).length) delete c.suggestions;
+        }
+        break;
+      }
+      case 'acceptSuggestion': {
+        // Undo an acceptance: value goes back, suggestion comes back.
+        this._writeField(entry.entityId, entry.componentId, entry.path, entry.prev);
+        const b = this._bag(entry.entityId, entry.componentId, true);
+        if (b) b[entry.path] = entry.value;
+        break;
+      }
+      case 'rejectSuggestion': {
+        const b = this._bag(entry.entityId, entry.componentId, true);
+        if (b) b[entry.path] = entry.value;
+        break;
+      }
       case 'addEntity':
         this._graveyard.set(entry.id, this.entities.get(entry.id));
         this._detachEntity(entry.id);
@@ -254,7 +405,11 @@ export class SceneDocument {
       }
       case 'acceptPending': {
         const e = this.entities.get(entry.entityId);
-        if (e) { e.pending = true; for (const c of e.components.values()) c.pending = true; }
+        if (!e) break;
+        if (entry.wasPending) e.pending = true;
+        // Field suggestions accepted by this action were pushed as their own
+        // acceptSuggestion entries inside the same group, so they invert
+        // themselves; nothing else to do here.
         break;
       }
       default: break;
@@ -265,7 +420,27 @@ export class SceneDocument {
     switch (entry.type) {
       case 'setField':
         this._writeField(entry.entityId, entry.componentId, entry.path, entry.value);
+        if (entry.clearedSuggestion !== undefined) {
+          const b = this._bag(entry.entityId, entry.componentId, false);
+          if (b) delete b[entry.path];
+        }
         break;
+      case 'suggestField': {
+        const b = this._bag(entry.entityId, entry.componentId, true);
+        if (b) b[entry.path] = entry.value;
+        break;
+      }
+      case 'acceptSuggestion': {
+        this._writeField(entry.entityId, entry.componentId, entry.path, entry.value);
+        const b = this._bag(entry.entityId, entry.componentId, false);
+        if (b) delete b[entry.path];
+        break;
+      }
+      case 'rejectSuggestion': {
+        const b = this._bag(entry.entityId, entry.componentId, false);
+        if (b) delete b[entry.path];
+        break;
+      }
       case 'addEntity':
         this._reattachEntity(this._graveyard.get(entry.id));
         break;
@@ -280,7 +455,7 @@ export class SceneDocument {
       }
       case 'acceptPending': {
         const e = this.entities.get(entry.entityId);
-        if (e) { e.pending = false; for (const c of e.components.values()) c.pending = false; }
+        if (e && entry.wasPending) e.pending = false;
         break;
       }
       default: break;
@@ -313,19 +488,23 @@ export class SceneDocument {
   }
 
   serialize() {
-    const out = { entities: [], root: this.root, files: [] };
+    const out = { entities: [], root: this.root };
     for (const e of this.entities.values()) {
+      const { components, ...rest } = e;
       out.entities.push({
-        ...e,
-        components: [...e.components.values()].map((c) => ({ id: c.id, type: c.type, fields: { ...c.fields }, pending: c.pending }))
+        ...rest,
+        ...(e.suggestions ? { suggestions: { ...e.suggestions } } : {}),
+        components: [...components.values()].map((c) => ({
+          id: c.id, type: c.type, fields: { ...c.fields }, pending: c.pending,
+          ...(c.suggestions ? { suggestions: { ...c.suggestions } } : {})
+        }))
       });
     }
-    if (this.files) for (const f of this.files.values()) out.files.push({ path: f.path, kind: f.kind, content: f.content });
     return out;
   }
 
   pendingIds() {
-    return [...this.entities.values()].filter((e) => e.pending).map((e) => e.id);
+    return [...this.entities.values()].filter((e) => e.pending || this.hasSuggestions(e)).map((e) => e.id);
   }
 
   load(data) {
@@ -333,13 +512,15 @@ export class SceneDocument {
     this.root = data.root || { world: [], ui: [] };
     this.assets.clear();
     for (const e of data.entities || []) {
-      const entity = { ...e, components: new Map() };
-      for (const c of e.components || []) entity.components.set(c.id, { ...c, fields: { ...c.fields } });
+      const { components, ...rest } = e;
+      const entity = { ...rest, components: new Map() };
+      if (e.suggestions) entity.suggestions = { ...e.suggestions };
+      for (const c of components || []) {
+        const comp = { ...c, fields: { ...c.fields } };
+        if (c.suggestions) comp.suggestions = { ...c.suggestions };
+        entity.components.set(c.id, comp);
+      }
       this.entities.set(e.id, entity);
-    }
-    if (Array.isArray(data.files)) {
-      this.files = new Map();
-      for (const f of data.files) if (f?.path) this.files.set(f.path, { path: f.path, kind: f.kind || 'script', content: f.content ?? '' });
     }
     this.undo.length = 0;
     this.redo.length = 0;

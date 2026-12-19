@@ -289,6 +289,127 @@ test('two separate actions undo independently', () => {
   assert.equal(d.entities.has(a.id), true);
 });
 
+console.log('AI field suggestions (human-wins, rejectable, undoable)');
+
+test('AI suggestion after a human edit never overwrites the human value', () => {
+  const d = new SceneDocument();
+  const e = d.addEntity();
+  const c = d.addComponent(e.id, 'MeshRenderer');
+  d.setField(e.id, c.id, 'color', '#111111', { source: 'human' });
+  d.setField(e.id, c.id, 'color', '#ff0000', { source: 'ai', pending: true });
+  assert.equal(e.components.get(c.id).fields.color, '#111111', 'live value untouched');
+  assert.equal(e.components.get(c.id).suggestions.color, '#ff0000', 'suggestion stored beside');
+});
+
+test('human edit after an AI suggestion wins and consumes the suggestion', () => {
+  const d = new SceneDocument();
+  const e = d.addEntity();
+  const c = d.addComponent(e.id, 'MeshRenderer');
+  d.setField(e.id, c.id, 'color', '#ff0000', { source: 'ai', pending: true });
+  d.setField(e.id, c.id, 'color', '#111111', { source: 'human' });
+  assert.equal(e.components.get(c.id).fields.color, '#111111');
+  assert.equal(e.components.get(c.id).suggestions, undefined);
+});
+
+test('field-level AI suggestion is listed as pending and can be rejected', () => {
+  const d = new SceneDocument();
+  const e = d.addEntity();
+  const c = d.addComponent(e.id, 'Light');
+  const def = e.components.get(c.id).fields.color;
+  d.setField(e.id, c.id, 'color', '#ff0000', { source: 'ai', pending: true });
+  assert.deepEqual(d.pendingIds(), [e.id]);
+  assert.equal(d.rejectSuggestion(e.id, c.id, 'color'), true);
+  assert.deepEqual(d.pendingIds(), []);
+  assert.equal(e.components.get(c.id).fields.color, def, 'default value intact');
+});
+
+test('accepting a field suggestion applies it; undo restores value and suggestion', () => {
+  const d = new SceneDocument();
+  const e = d.addEntity();
+  const c = d.addComponent(e.id, 'Light');
+  const def = e.components.get(c.id).fields.color;
+  d.setField(e.id, c.id, 'color', '#ff0000', { source: 'ai', pending: true });
+  d.acceptSuggestion(e.id, c.id, 'color');
+  assert.equal(e.components.get(c.id).fields.color, '#ff0000');
+  assert.deepEqual(d.pendingIds(), []);
+  d.undoLast();
+  assert.equal(e.components.get(c.id).fields.color, def, 'value reverted');
+  assert.equal(e.components.get(c.id).suggestions?.color, '#ff0000', 'suggestion restored');
+});
+
+test('undoing an AI suggestion leaves no pending residue', () => {
+  const d = new SceneDocument();
+  const e = d.addEntity();
+  const c = d.addComponent(e.id, 'MeshRenderer');
+  d.setField(e.id, c.id, 'color', '#ff0000', { source: 'ai', pending: true });
+  d.undoLast();
+  assert.equal(e.components.get(c.id).suggestions, undefined);
+  assert.deepEqual(d.pendingIds(), []);
+});
+
+test('acceptPending also accepts field suggestions on a human-owned entity', () => {
+  const d = new SceneDocument();
+  const e = d.addEntity();
+  const c = d.addComponent(e.id, 'MeshRenderer');
+  d.setField(e.id, c.id, 'color', '#ff0000', { source: 'ai', pending: true });
+  d.acceptPending(e.id);
+  assert.equal(e.components.get(c.id).fields.color, '#ff0000');
+  assert.deepEqual(d.pendingIds(), []);
+});
+
+test('transform suggestions are stored on the entity', () => {
+  const d = new SceneDocument();
+  const e = d.addEntity();
+  d.setTransform(e.id, 'position', [9, 9, 9], { source: 'ai', pending: true });
+  assert.deepEqual(e.transform.position, [0, 0, 0], 'live transform untouched');
+  assert.deepEqual(e.suggestions.position, [9, 9, 9]);
+  d.acceptSuggestion(e.id, 'transform', 'position');
+  assert.deepEqual(e.transform.position, [9, 9, 9]);
+});
+
+test('deleting a parent and undoing restores the whole subtree', () => {
+  const d = new SceneDocument();
+  const p = d.addEntity({ name: 'P' });
+  const c1 = d.addEntity({ name: 'C1', parent: p.id });
+  const c2 = d.addEntity({ name: 'C2', parent: c1.id });
+  d.removeEntity(p.id);
+  assert.equal(d.entities.size, 0);
+  d.undoLast();
+  assert.equal(d.entities.has(p.id), true);
+  assert.equal(d.entities.has(c1.id), true);
+  assert.equal(d.entities.has(c2.id), true, 'grandchild restored too');
+  assert.deepEqual(d.entities.get(p.id).children, [c1.id]);
+  assert.deepEqual(d.entities.get(c1.id).children, [c2.id]);
+});
+
+test('a failed proposeNodes batch leaves nothing behind', () => {
+  const d = new SceneDocument();
+  const before = d.entities.size;
+  assert.throws(() => d.proposeNodes([{ name: 'A' }, { name: 'B', components: { Nope: {} } }]), /unknown component type/);
+  assert.equal(d.entities.size, before, 'partial batch rolled back');
+  assert.equal(d.undo.length, 0);
+});
+
+test('an AI-proposed entity is itself undoable', () => {
+  const d = new SceneDocument();
+  const before = d.entities.size;
+  d.proposeNodes([{ name: 'AI' }]);
+  assert.equal(d.entities.size, before + 1);
+  d.undoLast();
+  assert.equal(d.entities.size, before);
+});
+
+test('suggestions survive serialize/load round-trip', () => {
+  const d = new SceneDocument();
+  const e = d.addEntity();
+  const c = d.addComponent(e.id, 'MeshRenderer');
+  d.setField(e.id, c.id, 'color', '#ff0000', { source: 'ai', pending: true });
+  const d2 = new SceneDocument();
+  d2.load(JSON.parse(JSON.stringify(d.serialize())));
+  assert.equal(d2.entities.get(e.id).components.get(c.id).suggestions.color, '#ff0000');
+  assert.deepEqual(d2.pendingIds(), [e.id]);
+});
+
 console.log('mcp/exporter.mjs');
 
 const { exportSceneJs } = await import('../mcp/exporter.mjs');

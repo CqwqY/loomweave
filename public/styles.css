@@ -81,9 +81,12 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .seg button:hover { color: var(--fg); background: var(--bg3); }
 .seg button + button { border-left: 1px solid var(--border); }
 .seg button.active { background: var(--bg4); color: var(--accent2); border-color: transparent; }
-/* The workspace switcher is the primary mode control: it gets a hairline
-   accent on the active segment, nothing louder. */
-#workspace-seg button.active { box-shadow: inset 0 -2px 0 var(--accent); }
+/* The workspace picker: a real directory, not a virtual mode. */
+.ws-picker { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+.ws-label { color: var(--dim); }
+.ws-name { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); font-family: Consolas, "Courier New", monospace; }
+.ws-picker button { font-size: 11px; padding: 1px 8px; border: 1px solid var(--border); color: var(--muted); }
+.ws-picker button:hover { color: var(--fg); border-color: var(--border2); }
 
 .badge {
   font-size: 12px; padding: 2px 8px; border-radius: 10px;
@@ -115,7 +118,7 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 #inspector { flex: 1 1 0; }
 #hierarchy .tree { flex: 1; }
 
-/* ---- file explorer ---- */
+/* ---- file explorer (real directory tree) ---- */
 .file-tree { flex: 1; overflow: auto; padding: 4px 0; }
 .file-item {
   display: flex; align-items: center; gap: 6px;
@@ -124,14 +127,21 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .file-item:hover { background: var(--bg3); }
 .file-item.selected { background: var(--bg4); color: var(--accent2); }
 .file-item.selected .ficon { color: var(--accent2); }
-.file-item .ficon { width: 14px; text-align: center; color: var(--dim); font-size: 11px; font-family: Consolas, "Courier New", monospace; }
+.file-item .chev { width: 10px; color: var(--dim); font-size: 10px; font-family: Consolas, monospace; }
+.file-item.dir > .fname { color: var(--muted); }
+.file-item.dir:hover > .fname { color: var(--fg); }
+.file-item .ficon { width: 16px; text-align: center; color: var(--dim); font-size: 10px; font-family: Consolas, "Courier New", monospace; }
 .file-item .fname { flex: 1; overflow: hidden; text-overflow: ellipsis; }
-.file-item .fdel {
-  visibility: hidden; border: 0; padding: 0 4px; font-size: 11px; color: var(--muted); line-height: 16px;
+.file-item .ftools { display: none; gap: 2px; }
+.file-item:hover .ftools { display: flex; }
+.file-item .fbtn {
+  border: 0; padding: 0 4px; font-size: 11px; line-height: 16px; color: var(--muted);
+  font-family: Consolas, monospace;
 }
-.file-item:hover .fdel { visibility: visible; }
-.file-item .fdel:hover { color: var(--err); }
-.file-group { padding: 6px 10px 2px; font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: 0.6px; }
+.file-item .fbtn:hover { color: var(--fg); background: var(--bg4); }
+.file-item .fbtn[title="删除"]:hover { color: var(--err); }
+.file-children { display: block; }
+.code-view.dirty { border-left: 2px solid var(--accent); padding-left: 6px; }
 
 .panel-header {
   display: flex; align-items: center; justify-content: space-between;
@@ -237,6 +247,18 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .accept-bar .accept { color: var(--ok); border-color: var(--ok); }
 .accept-bar .accept:hover { background: rgba(111, 207, 138, 0.12); }
 .accept-bar .reject:hover { background: rgba(229, 88, 79, 0.12); border-color: var(--err); }
+
+/* Per-field AI suggestion: compact inline bar under the field's input. */
+.suggest-bar {
+  grid-column: 1 / -1;
+  display: flex; align-items: center; gap: 6px;
+  margin: 2px 0 2px 0; padding: 3px 6px;
+  background: var(--pending-dim); border: 1px solid var(--pending); border-radius: var(--radius);
+}
+.suggest-bar .suggest-val { flex: 1; font-size: 11px; color: var(--pending); font-family: Consolas, "Courier New", monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.suggest-bar button { font-size: 11px; padding: 1px 7px; border: 1px solid var(--pending); color: var(--fg); }
+.suggest-bar .accept:hover { background: rgba(111, 207, 138, 0.15); border-color: var(--ok); color: var(--ok); }
+.suggest-bar .reject:hover { background: rgba(229, 88, 79, 0.15); border-color: var(--err); color: var(--err); }
 
 /* ---- console / assets / code ---- */
 .tabs { display: flex; gap: 2px; }

@@ -11,7 +11,6 @@ const state = {
   mode: 'edit',            // edit | preview
   vp: '3d',                // 3d | 2d
   gizmo: 'translate',      // translate | rotate | scale | rect
-  workspace: 'scene',      // scene | ui | assets
   selected: null,
   openFile: null,
   layerVisible: { world: true, ui: true },
@@ -255,6 +254,23 @@ function fieldRow(label, input, fid, pending) {
   return row;
 }
 
+// Inline accept/reject bar for one AI field suggestion.
+function suggestBar(entityId, compId, path, value) {
+  const bar = document.createElement('div');
+  bar.className = 'suggest-bar';
+  const sv = document.createElement('span');
+  sv.className = 'suggest-val';
+  sv.textContent = `AI: ${typeof value === 'object' ? JSON.stringify(value) : value}`;
+  const acc = document.createElement('button');
+  acc.className = 'accept'; acc.textContent = '采纳';
+  acc.onclick = () => { doc.acceptSuggestion(entityId, compId, path); onFieldChanged(entityId); };
+  const rej = document.createElement('button');
+  rej.className = 'reject'; rej.textContent = '拒绝';
+  rej.onclick = () => { doc.rejectSuggestion(entityId, compId, path); onFieldChanged(entityId); };
+  bar.appendChild(sv); bar.appendChild(acc); bar.appendChild(rej);
+  return bar;
+}
+
 function numberInput(val, onChange) {
   const i = document.createElement('input');
   i.type = 'number';
@@ -273,18 +289,26 @@ function renderInspector() {
     return;
   }
   const e = doc.entities.get(id);
+  const hasFieldSuggestions = !e.pending && doc.hasSuggestions(e);
 
-  if (e.pending) {
+  if (e.pending || hasFieldSuggestions) {
     const bar = document.createElement('div');
     bar.className = 'accept-bar';
-    bar.innerHTML = '<span>AI 建议 - 待确认</span>';
+    bar.innerHTML = e.pending
+      ? '<span>AI 建议 - 待确认</span>'
+      : '<span>AI 字段建议 - 待确认</span>';
     const acc = document.createElement('button');
     acc.className = 'accept';
     acc.textContent = '接受';
-    acc.onclick = () => { doc.acceptPending(id); toast('已接受 AI 建议'); };
+    acc.onclick = () => { doc.acceptPending(id); onFieldChanged(id); toast('已接受 AI 建议'); };
     const rej = document.createElement('button');
+    rej.className = 'reject';
     rej.textContent = '拒绝';
-    rej.onclick = () => { doc.rejectPending(id); select(null); toast('已拒绝'); };
+    rej.onclick = () => {
+      doc.rejectPending(id);
+      if (e.pending) select(null); else onFieldChanged(id);
+      toast('已拒绝');
+    };
     bar.appendChild(acc); bar.appendChild(rej);
     body.appendChild(bar);
   }
@@ -327,6 +351,7 @@ function renderInspector() {
       }));
     });
     row.appendChild(v);
+    if (e.suggestions && key in e.suggestions) row.appendChild(suggestBar(id, 'transform', key, e.suggestions[key]));
     const fid = document.createElement('span');
     fid.className = 'fid';
     fid.textContent = `fld_${e.id.slice(4)}_${key}`;
@@ -362,7 +387,9 @@ function renderInspector() {
         input.value = val == null ? '' : String(val);
         input.addEventListener('change', () => { doc.setField(id, c.id, k, input.value, { source: 'human' }); onFieldChanged(id); });
       }
-      fields.appendChild(fieldRow(FIELD_LABELS[k] || k, input, `fld_${c.id.slice(4)}_${k}`, c.pending));
+      const r = fieldRow(FIELD_LABELS[k] || k, input, `fld_${c.id.slice(4)}_${k}`, c.pending);
+      if (c.suggestions && k in c.suggestions) r.appendChild(suggestBar(id, c.id, k, c.suggestions[k]));
+      fields.appendChild(r);
     }
     const actions = document.createElement('div');
     actions.className = 'comp-actions';
@@ -456,130 +483,137 @@ function toast(msg) {
 }
 
 // ---- file explorer ----------------------------------------------------------------
-// The left column is a project file explorer. Scripts live in doc.files and
-// are editable in the code tab; scene/ui/assets are virtual entries that map
-// to workspaces.
+// The left column is a real file explorer over the open working directory.
+// Every operation goes through window.loomweave (preload IPC -> main process
+// Workspace), which confines every path to the workspace root on disk.
 
-const FILE_KIND = {
-  scene: { icon: 'S', label: '场景', ws: 'scene' },
-  ui: { icon: 'U', label: 'UI', ws: 'ui' },
-  assets: { icon: 'A', label: '资源', ws: 'assets' },
-  script: { icon: 'J', label: '脚本', ws: 'assets' }
-};
+const TEXT_EXT = /\.(js|mjs|cjs|ts|tsx|jsx|json|html|htm|css|md|txt|glsl|vert|frag|wgsl|svg|xml|yml|yaml|toml|ini|cfg|csv|bat|cmd|ps1|sh|loomweave)$/i;
 
-const defaultFiles = [
-  { path: 'scene/main.scene', kind: 'scene' },
-  { path: 'ui/hud.ui', kind: 'ui' },
-  { path: 'assets/', kind: 'assets' }
-];
+const fileState = { open: null, expanded: new Set(['']), dir: null, dirty: new Set() };
+let treeRefreshTimer = null;
 
-function ensureFiles() {
-  if (!doc.files) doc.files = new Map();
-  if (doc.files.size === 0) {
-    for (const f of defaultFiles) doc.files.set(f.path, { path: f.path, kind: f.kind, content: '' });
-    // A starter script so the explorer is not empty on first launch.
-    doc.files.set('scripts/player.js', { path: 'scripts/player.js', kind: 'script', content: starterScript() });
-  }
-  if (!state.openFile) state.openFile = 'scripts/player.js';
+function lw() { return window.loomweave; }
+function isTextFile(name) { return TEXT_EXT.test(name); }
+function fileIcon(name, kind) {
+  if (kind === 'dir') return 'D';
+  const ext = name.split('.').pop().toLowerCase();
+  if (ext === 'json' || ext === 'loomweave') return '{}';
+  if (ext === 'html' || ext === 'htm') return '<>';
+  if (ext === 'css') return '#';
+  if (ext === 'md' || ext === 'txt') return 'M';
+  return 'J';
 }
 
-function starterScript() {
-  return [
-    '// LoomWeave script. Attach to an entity via a Script component.',
-    '// The editor exports this file as-is; it runs in the browser.',
-    '',
-    'export default function player({ entity, THREE, scene, dt }) {',
-    '  // Called every frame while previewing. Mutate the Three.js object:',
-    '  // obj.rotation.y += dt;',
-    '}',
-    ''
-  ].join('\n');
+async function listDirSafe(rel) {
+  const r = await lw().listDir(rel);
+  return r?.ok ? r.value : { exists: false, entries: [] };
 }
 
-const fileState = { open: null };
-
-function fileKindOf(path) {
-  const f = doc.files?.get(path);
-  if (f?.kind) return f.kind;
-  if (/\.(scene)$/i.test(path)) return 'scene';
-  if (/\.(ui)$/i.test(path)) return 'ui';
-  if (/\.(js|mjs|ts)$/i.test(path)) return 'script';
-  return 'assets';
-}
-
-function renderFiles() {
-  ensureFiles();
+async function renderFiles() {
+  if (!lw()) return;
   const root = document.getElementById('file-tree');
   root.innerHTML = '';
-  const groups = new Map(); // top folder -> entries
-  for (const f of doc.files.values()) {
-    const top = f.path.includes('/') ? f.path.split('/')[0] : '/';
-    if (!groups.has(top)) groups.set(top, []);
-    groups.get(top).push(f);
+  if (!fileState.dir) {
+    root.innerHTML = '<p class="empty">未打开工作目录。点击顶栏"工作目录"选择一个项目文件夹。</p>';
+    return;
   }
-  for (const [top, list] of [...groups.entries()].sort()) {
-    const g = document.createElement('div');
-    g.className = 'file-group';
-    g.textContent = top === '/' ? '项目' : top;
-    root.appendChild(g);
-    for (const f of list.sort((a, b) => a.path.localeCompare(b.path))) {
-      const kind = fileKindOf(f.path);
-      const meta = FILE_KIND[kind] || FILE_KIND.assets;
+  const addEntries = async (rel, depth, container) => {
+    const { entries } = await listDirSafe(rel);
+    for (const ent of entries) {
       const div = document.createElement('div');
-      div.className = 'file-item' + (fileState.open === f.path ? ' selected' : '');
-      div.dataset.path = f.path;
-      div.innerHTML = `<span class="ficon">${meta.icon}</span><span class="fname" title="${escapeHtml(f.path)}">${escapeHtml(f.path.split('/').pop() || f.path)}</span>`;
-      if (kind === 'script') {
-        const del = document.createElement('button');
-        del.className = 'fdel';
-        del.title = '删除文件';
-        del.textContent = 'x';
-        del.addEventListener('click', (ev) => { ev.stopPropagation(); removeFile(f.path); });
-        div.appendChild(del);
-        div.addEventListener('click', () => openFile(f.path));
+      const isOpen = ent.kind === 'dir' && fileState.expanded.has(ent.path);
+      div.className = 'file-item' + (ent.kind === 'dir' ? ' dir' : '') + (fileState.open === ent.path ? ' selected' : '');
+      div.dataset.path = ent.path;
+      div.style.paddingLeft = (10 + depth * 12) + 'px';
+      const chev = ent.kind === 'dir' ? `<span class="chev">${isOpen ? 'v' : '>'}</span>` : '';
+      div.innerHTML = `${chev}<span class="ficon">${fileIcon(ent.name, ent.kind)}</span><span class="fname" title="${escapeHtml(ent.path)}">${escapeHtml(ent.name)}</span>`;
+      if (ent.kind === 'dir') {
+        div.addEventListener('click', () => { fileState.expanded.has(ent.path) ? fileState.expanded.delete(ent.path) : fileState.expanded.add(ent.path); renderFiles(); });
+        container.appendChild(div);
+        if (isOpen) {
+          const child = document.createElement('div');
+          child.className = 'file-children';
+          container.appendChild(child);
+          await addEntries(ent.path, depth + 1, child);
+        }
       } else {
-        div.addEventListener('click', () => switchWorkspace(meta.ws, { fromFile: true }));
+        div.addEventListener('click', () => openFile(ent.path));
+        const tools = document.createElement('span');
+        tools.className = 'ftools';
+        if (isTextFile(ent.name)) {
+          const ed = document.createElement('button'); ed.className = 'fbtn'; ed.title = '编辑'; ed.textContent = 'e';
+          ed.addEventListener('click', (ev) => { ev.stopPropagation(); openFile(ent.path); });
+          tools.appendChild(ed);
+        }
+        const rn = document.createElement('button'); rn.className = 'fbtn'; rn.title = '重命名'; rn.textContent = 'r';
+        rn.addEventListener('click', (ev) => { ev.stopPropagation(); renameFile(ent.path); });
+        tools.appendChild(rn);
+        const del = document.createElement('button'); del.className = 'fbtn'; del.title = '删除'; del.textContent = 'x';
+        del.addEventListener('click', (ev) => { ev.stopPropagation(); removeFile(ent.path); });
+        tools.appendChild(del);
+        div.appendChild(tools);
+        container.appendChild(div);
       }
-      root.appendChild(div);
     }
-  }
+  };
+  await addEntries('', 0, root);
 }
 
-function openFile(path) {
-  const f = doc.files?.get(path);
-  if (!f) return;
+function scheduleTreeRefresh() {
+  clearTimeout(treeRefreshTimer);
+  treeRefreshTimer = setTimeout(() => { renderFiles(); }, 150);
+}
+
+async function openFile(path) {
+  const r = await lw().readFile(path);
+  if (!r?.ok) { log(`读取失败 ${path}: ${r?.error || ''}`, 'err'); toast('无法读取: ' + (r?.error || 'unknown')); return; }
+  if (fileState.open && fileState.dirty.has(fileState.open)) await saveOpenFile(document.getElementById('code-view'));
   fileState.open = path;
   document.querySelector('[data-tab="code"]').click();
   const view = document.getElementById('code-view');
-  view.textContent = f.content || '';
+  view.textContent = r.value;
   view.dataset.editing = path;
+  fileState.dirty.delete(path);
   renderFiles();
   log(`打开 ${path}`, 'ok');
 }
 
-function newFile() {
-  ensureFiles();
-  let n = 1;
-  let path;
-  do { path = `scripts/untitled-${n++}.js`; } while (doc.files.has(path));
-  doc.files.set(path, { path, kind: 'script', content: starterScript() });
-  doc.revision++;
-  renderFiles();
-  openFile(path);
-  log(`新建 ${path}`, 'ok');
+async function newFile() {
+  if (!fileState.dir) return toast('先打开一个工作目录');
+  const name = prompt('新文件路径 (相对工作目录，可用 / 建子目录)', 'scripts/untitled.js');
+  if (!name) return;
+  const clean = name.trim().replace(/^\/+/, '');
+  const r = await lw().createFile(clean);
+  if (!r?.ok) { toast('新建失败: ' + r.error); log(`新建失败 ${clean}: ${r.error}`, 'err'); return; }
+  const parent = clean.includes('/') ? clean.slice(0, clean.lastIndexOf('/')) : '';
+  for (let p = parent; p; p = p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '') fileState.expanded.add(p);
+  await renderFiles();
+  if (isTextFile(clean)) await openFile(clean);
+  log(`新建 ${clean}`, 'ok');
 }
 
-function removeFile(path) {
-  if (!doc.files.has(path)) return;
-  doc.files.delete(path);
-  if (fileState.open === path) fileState.open = null;
-  doc.revision++;
-  renderFiles();
-  log(`删除 ${path}`);
+async function removeFile(path) {
+  if (!confirm(`删除 ${path} ? 此操作不可撤销 (走系统磁盘)。`)) return;
+  const r = await lw().deleteFile(path);
+  if (!r?.ok) { toast('删除失败: ' + r.error); log(`删除失败 ${path}: ${r.error}`, 'err'); return; }
+  if (fileState.open === path) { fileState.open = null; const v = document.getElementById('code-view'); v.dataset.editing = ''; pushCode(); }
+  await renderFiles();
+  log(`删除 ${path}`, 'ok');
 }
 
-// Code tab: make the export view editable when a script is open, and save on
-// Ctrl+S / blur back into doc.files.
+async function renameFile(path) {
+  const to = prompt('重命名为 (相对工作目录)', path);
+  if (!to || to === path) return;
+  const r = await lw().renameFile(path, to.trim());
+  if (!r?.ok) { toast('重命名失败: ' + r.error); log(`重命名失败 ${path}: ${r.error}`, 'err'); return; }
+  if (fileState.open === path) fileState.open = r.value;
+  const v = document.getElementById('code-view');
+  if (v.dataset.editing === path) v.dataset.editing = r.value;
+  await renderFiles();
+  log(`重命名 ${path} -> ${r.value}`, 'ok');
+}
+
+// Code tab: editable when a file is open; Ctrl+S / blur writes to disk.
 function wireCodeEditing() {
   const view = document.getElementById('code-view');
   view.setAttribute('contenteditable', 'true');
@@ -587,36 +621,75 @@ function wireCodeEditing() {
   view.addEventListener('blur', () => saveOpenFile(view));
   view.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveOpenFile(view); }
+    if (e.key === 'Tab') { e.preventDefault(); document.execCommand('insertText', false, '  '); }
+  });
+  view.addEventListener('input', () => {
+    if (view.dataset.editing) { fileState.dirty.add(view.dataset.editing); setCodeDirty(true); }
   });
 }
 
-function saveOpenFile(view) {
+function setCodeDirty(on) {
+  document.getElementById('code-view').classList.toggle('dirty', on);
+}
+
+async function saveOpenFile(view) {
   const path = view.dataset.editing;
-  if (!path || !doc.files?.has(path)) return;
-  doc.files.get(path).content = view.innerText;
+  if (!path) return;
+  const r = await lw().writeFile(path, view.innerText);
+  if (!r?.ok) { log(`保存失败 ${path}: ${r.error}`, 'err'); toast('保存失败: ' + r.error); return; }
+  fileState.dirty.delete(path);
+  setCodeDirty(false);
   log(`已保存 ${path}`, 'ok');
 }
 
-// ---- workspaces -----------------------------------------------------------------------
-// scene: world + ui editing (the viewport). ui: 2D UI designer. assets: files.
+// ---- working directory ---------------------------------------------------------------
 
-function switchWorkspace(ws, { fromFile = false } = {}) {
-  if (!['scene', 'ui', 'assets'].includes(ws)) return false;
-  state.workspace = ws;
-  document.querySelectorAll('#workspace-seg button').forEach((b) => b.classList.toggle('active', b.dataset.ws === ws));
-  if (ws === 'ui') {
-    if (state.vp !== '2d') document.querySelector('#vp-seg [data-vp="2d"]').click();
-    if (state.layerVisible.ui === false) { state.layerVisible.ui = true; document.getElementById('layer-ui').checked = true; rebuildViews(); }
-  } else if (ws === 'scene') {
-    if (state.vp !== '3d') document.querySelector('#vp-seg [data-vp="3d"]').click();
-  } else if (ws === 'assets') {
-    // Assets workspace = open the file explorer's first script in the code tab.
-    const first = [...(doc.files?.values() || [])].find((f) => f.kind === 'script');
-    if (first) openFile(first.path);
-    else if (!fromFile) toast('没有脚本文件');
+async function initWorkspace() {
+  const cur = await lw().getWorkspace();
+  if (cur?.ok && cur.value) await applyWorkspace(cur.value);
+  else showNoWorkspace();
+  document.getElementById('btn-open-dir').onclick = openWorkspaceDialog;
+  document.getElementById('btn-recent-dirs').onclick = showRecentDirs;
+  lw().onWorkspaceChanged(applyWorkspace);
+  lw().onFsChanged(() => scheduleTreeRefresh());
+}
+
+async function openWorkspaceDialog() {
+  const r = await lw().pickWorkspace();
+  if (r?.ok && r.value) { toast('工作目录: ' + shortDir(r.value)); log(`打开工作目录 ${r.value}`, 'ok'); }
+}
+
+async function showRecentDirs() {
+  const r = await lw().recentWorkspaces();
+  const list = r?.ok ? r.value : [];
+  if (!list.length) return toast('没有最近的工作目录');
+  const i = prompt('输入序号打开最近的工作目录:\n' + list.map((p, n) => `${n + 1}. ${p}`).join('\n'), '1');
+  if (!i) return;
+  const dir = list[Number(i) - 1];
+  if (!dir) return toast('序号无效');
+  await lw().openWorkspace(dir);
+}
+
+function shortDir(p) { return p ? p.split(/[\\/]/).pop() : ''; }
+
+async function applyWorkspace(dir) {
+  fileState.dir = dir;
+  fileState.expanded = new Set(['']);
+  const nameEl = document.getElementById('project-name');
+  nameEl.textContent = shortDir(dir);
+  nameEl.title = dir;
+  document.getElementById('files-title').textContent = '文件 - ' + shortDir(dir);
+  // The scene document lives in the working directory too. Load it if present.
+  const res = await lw().loadDoc('scene.loomweave.json');
+  if (res?.ok && res.value) {
+    try { doc.load(res.value); rebuildViews(); renderTree(); refreshPending(); pushCode(); log('已加载 scene.loomweave.json', 'ok'); }
+    catch (err) { log(`场景文件解析失败: ${err.message}`, 'err'); }
   }
-  log(`工作空间: ${ws}`, 'ok');
-  return true;
+  fileState.open = null;
+  fileState.dirty.clear();
+  document.getElementById('code-view').dataset.editing = '';
+  await renderFiles();
+  snapshotAndBroadcast('workspace');
 }
 
 // ---- AI bridge + pending drawer --------------------------------------------------------
@@ -626,7 +699,7 @@ function switchWorkspace(ws, { fromFile = false } = {}) {
 let applyingRemote = false;
 
 function snapshotAndBroadcast(source) {
-  bridge.send('doc', { doc: doc.serialize(), source });
+  bridge.send('doc', { doc: doc.serialize(), workspace: fileState.dir, source });
 }
 
 const bridge = new Bridge({
@@ -657,11 +730,12 @@ const bridge = new Bridge({
       const p = msg.payload || {};
       applyingRemote = true;
       try {
-        const changed = doc.setField(p.entityId, p.componentId, p.path, p.value, { source: 'ai', pending: true });
+        const suggested = doc.setField(p.entityId, p.componentId, p.path, p.value, { source: 'ai', pending: true });
         applyingRemote = false;
         log(`AI 建议修改字段 ${p.path}`, 'ai');
         refreshPending();
-        if (rid) bridge.ack(rid, { ok: true, changed, doc: doc.serialize() });
+        if (state.selected === p.entityId) renderInspector();
+        if (rid) bridge.ack(rid, { ok: true, suggested, doc: doc.serialize() });
       } catch (err) {
         applyingRemote = false;
         log(String(err.message), 'err');
@@ -669,38 +743,84 @@ const bridge = new Bridge({
       }
       return;
     }
-    if (msg.type === 'ack') return; // hub -> mcp only; editor never receives
-    if (msg.type === 'switchWorkspace') {
-      const ok = switchWorkspace(msg.payload?.workspace);
-      if (rid) bridge.ack(rid, { ok, workspace: state.workspace, doc: doc.serialize() });
-      return;
-    }
-    if (msg.type === 'listFiles') {
-      ensureFiles();
-      const files = [...doc.files.values()].map((f) => ({ path: f.path, kind: f.kind }));
-      if (rid) bridge.ack(rid, { ok: true, files });
-      return;
-    }
-    if (msg.type === 'readFile') {
-      const f = doc.files?.get(msg.payload?.path);
-      if (rid) bridge.ack(rid, f ? { ok: true, path: f.path, content: f.content } : { ok: false, error: 'file not found' });
-      return;
-    }
-    if (msg.type === 'writeFile') {
+    if (msg.type === 'withdrawSuggestion') {
       const p = msg.payload || {};
-      if (!p?.path) { if (rid) bridge.ack(rid, { ok: false, error: 'path required' }); return; }
-      ensureFiles();
-      const existed = doc.files.has(p.path);
-      doc.files.set(p.path, { path: p.path, kind: fileKindOf(p.path), content: String(p.content ?? '') });
-      doc.revision++;
-      renderFiles();
-      if (fileState.open === p.path) openFile(p.path);
-      log(`${existed ? 'AI 修改' : 'AI 新建'} ${p.path}`, 'ai');
-      if (rid) bridge.ack(rid, { ok: true, path: p.path, created: !existed });
+      const withdrawn = doc.rejectSuggestion(p.entityId, p.componentId, p.path);
+      log(withdrawn ? `AI 撤回字段建议 ${p.path}` : `AI 撤回失败 (无待处理建议): ${p.path}`, withdrawn ? 'ai' : '');
+      refreshPending();
+      if (state.selected === p.entityId) renderInspector();
+      if (rid) bridge.ack(rid, { ok: true, withdrawn, doc: doc.serialize() });
+      return;
+    }
+    if (msg.type === 'rejectPending') {
+      const p = msg.payload || {};
+      const e = doc.entities.get(p.entityId);
+      const ok = !!e && e.pending && doc.rejectPending(p.entityId);
+      log(ok ? `AI 撤回待确认节点 ${e.name}` : `AI 撤回失败 (非待确认节点): ${p.entityId}`, ok ? 'ai' : '');
+      refreshPending();
+      if (state.selected === p.entityId && ok) select(null);
+      if (rid) bridge.ack(rid, { ok: true, withdrawn: ok, doc: doc.serialize() });
+      return;
+    }
+    if (msg.type === 'ack') return; // hub -> mcp only; editor never receives
+    if (msg.type === 'listFiles') { handleListFiles(rid); return; }
+    if (msg.type === 'readFile') { handleReadFile(rid, msg.payload?.path); return; }
+    if (msg.type === 'writeFile') { handleWriteFile(rid, msg.payload); return; }
+    if (msg.type === 'openWorkspace') {
+      const p = msg.payload || {};
+      const r = awaitableWorkspace(p.dir);
+      r.then((dir) => { log(`AI 切换工作目录 ${dir}`, 'ai'); if (rid) bridge.ack(rid, { ok: true, dir, doc: doc.serialize() }); })
+        .catch((err) => { log(`AI 切换工作目录失败: ${err.message}`, 'err'); if (rid) bridge.ack(rid, { ok: false, error: String(err.message) }); });
       return;
     }
   }
 });
+
+// ---- AI file access (real disk via the main-process Workspace) --------------------------
+
+async function listWorkspaceFiles(dir, depth, out, max) {
+  if (depth > 6 || out.length >= max) return out;
+  const { entries } = await listDirSafe(dir);
+  for (const ent of entries) {
+    if (out.length >= max) break;
+    if (ent.kind === 'dir') await listWorkspaceFiles(ent.path, depth + 1, out, max);
+    else out.push({ path: ent.path, size: ent.size, mtime: ent.mtime });
+  }
+  return out;
+}
+
+async function handleListFiles(rid) {
+  try {
+    if (!fileState.dir) { bridge.ack(rid, { ok: false, error: 'no workspace open' }); return; }
+    const files = await listWorkspaceFiles('', 0, [], 500);
+    bridge.ack(rid, { ok: true, dir: fileState.dir, files });
+  } catch (err) { bridge.ack(rid, { ok: false, error: String(err.message) }); }
+}
+
+async function handleReadFile(rid, path) {
+  if (typeof path !== 'string' || !path) { bridge.ack(rid, { ok: false, error: 'path required' }); return; }
+  const r = await lw().readFile(path);
+  if (!r?.ok) { bridge.ack(rid, { ok: false, error: r.error || 'file not found' }); return; }
+  bridge.ack(rid, { ok: true, path, content: r.value, size: r.value.length });
+}
+
+async function handleWriteFile(rid, p) {
+  if (!p?.path) { bridge.ack(rid, { ok: false, error: 'path required' }); return; }
+  if (!fileState.dir) { bridge.ack(rid, { ok: false, error: 'no workspace open' }); return; }
+  const before = await lw().fileStats(p.path);
+  const r = await lw().writeFile(p.path, String(p.content ?? ''));
+  if (!r?.ok) { bridge.ack(rid, { ok: false, error: r.error }); return; }
+  if (fileState.open === r.value) { await openFile(r.value); } else scheduleTreeRefresh();
+  log(`${before?.ok && before.value ? 'AI 修改' : 'AI 新建'} ${r.value}`, 'ai');
+  bridge.ack(rid, { ok: true, path: r.value, created: !(before?.ok && before.value) });
+}
+
+function awaitableWorkspace(dir) {
+  return new Promise((resolve, reject) => {
+    if (typeof dir !== 'string' || !dir.trim()) return reject(new Error('dir required'));
+    lw().openWorkspace(dir).then((r) => r?.ok ? resolve(r.value) : reject(new Error(r?.error || 'open failed'))).catch(reject);
+  });
+}
 
 // Every human-side change is pushed to the hub so MCP clients stay current.
 doc.subscribe((evt) => {
@@ -786,19 +906,31 @@ document.getElementById('btn-pending').onclick = () => {
   toast(`${ids.length} 条 AI 建议待确认`);
 };
 
-document.getElementById('btn-export').onclick = () => {
+document.getElementById('btn-export').onclick = async () => {
+  // Save the scene document into the working directory next to the code.
+  const r = await lw().saveDoc('scene.loomweave.json', doc.serialize());
+  if (r?.ok) toast('已保存 ' + r.value); else toast('保存失败: ' + (r?.error || ''));
   document.querySelector('[data-tab="code"]').click();
+  fileState.open = null;
+  document.getElementById('code-view').dataset.editing = '';
   pushCode();
-  toast('代码已生成到代码页签');
+  log(r?.ok ? `场景已保存 ${r.value}` : `场景保存失败 ${r?.error || ''}`, r?.ok ? 'ok' : 'err');
 };
 
 document.getElementById('layer-world').onchange = (e) => { state.layerVisible.world = e.target.checked; rebuildViews(); };
 document.getElementById('layer-ui').onchange = (e) => { state.layerVisible.ui = e.target.checked; rebuildViews(); };
 
-document.querySelectorAll('#workspace-seg button').forEach((b) => {
-  b.addEventListener('click', () => switchWorkspace(b.dataset.ws));
-});
 document.getElementById('btn-new-file').onclick = () => newFile();
+document.getElementById('btn-new-dir').onclick = async () => {
+  if (!fileState.dir) return toast('先打开一个工作目录');
+  const name = prompt('新文件夹路径 (相对工作目录)', 'scripts');
+  if (!name) return;
+  const r = await lw().createDir(name.trim().replace(/^\/+/, ''));
+  if (!r?.ok) { toast('新建失败: ' + r.error); return; }
+  fileState.expanded.add(name.trim().replace(/^\/+/, ''));
+  await renderFiles();
+  log(`新建文件夹 ${r.value}`, 'ok');
+};
 
 document.querySelectorAll('.tabs button').forEach((b) => {
   b.addEventListener('click', () => {
@@ -871,7 +1003,8 @@ function loop() {
 
 // ---- boot -------------------------------------------------------------------------------------
 
-// Seed scene so the first launch is not an empty void.
+// Seed scene so the first launch is not an empty void. applyWorkspace() may
+// replace it with scene.loomweave.json from the working directory.
 const floor = doc.addEntity({ name: 'Floor', layer: 'world' });
 doc.addComponent(floor.id, 'MeshRenderer', { mesh: 'box', color: '#262626' });
 doc.setTransform(floor.id, 'scale', [14, 0.2, 14]);
@@ -882,18 +1015,18 @@ doc.setTransform(hero.id, 'position', [0, 1, 0]);
 
 rebuildViews();
 renderTree();
-renderFiles();
 wireCodeEditing();
 pushCode();
 loop();
 log('LoomWeave 已启动', 'ok');
+initWorkspace();
 bridge.connect();
 
 // Self-test hook: `index.html?selftest=1` runs a functional check and prints a
 // machine-readable line to the console. Electron main captures it via
 // ELECTRON_ENABLE_LOGGING; used by scripts/verify.mjs.
 if (new URLSearchParams(location.search).has('selftest')) {
-  setTimeout(() => {
+  setTimeout(async () => {
     try {
       const r = { ok: true, checks: {} };
       r.checks.threeLoaded = typeof THREE !== 'undefined';
@@ -929,6 +1062,20 @@ if (new URLSearchParams(location.search).has('selftest')) {
       doc.acceptPending(ids[0]);
       r.checks.aiAcceptWorks = doc.pendingIds().length === 0;
 
+      // Functional: AI field suggestion never overwrites a human value, is
+      // rejectable, and renders an inline accept/reject bar.
+      const h = doc.entities.get(doc.root.world.find((x) => doc.entities.get(x)?.name === 'Hero'));
+      const hc = [...h.components.values()].find((c) => c.type === 'MeshRenderer');
+      const humanColor = hc.fields.color;
+      doc.setField(h.id, hc.id, 'color', '#ff0000', { source: 'ai', pending: true });
+      r.checks.aiSuggestionDoesNotOverwrite = hc.fields.color === humanColor && hc.suggestions?.color === '#ff0000';
+      r.checks.aiSuggestionIsPending = doc.pendingIds().includes(h.id);
+      select(h.id);
+      r.checks.aiSuggestionRendersBar = document.querySelectorAll('#insp-body .suggest-bar').length === 1;
+      doc.rejectSuggestion(h.id, hc.id, 'color');
+      r.checks.aiSuggestionRejectable = hc.suggestions === undefined && !doc.pendingIds().includes(h.id);
+      select(first);
+
       // Functional: code export contains a Mesh.
       r.checks.codeExportWorks = /new THREE\.Mesh/.test(exportSceneJs());
 
@@ -957,24 +1104,41 @@ if (new URLSearchParams(location.search).has('selftest')) {
       r.checks.layoutHierarchyAboveInspector = hier.bottom <= insp.top + 1 && hier.left === insp.left;
       r.checks.layoutFilesLeftOfViewport = files.right <= vp.left + 1;
 
-      // Functional: file explorer lists files and a script opens in the code tab.
-      r.checks.fileExplorerRenders = document.querySelectorAll('#file-tree .file-item').length >= 2;
-      const firstScript = [...doc.files.values()].find((f) => f.kind === 'script');
-      openFile(firstScript.path);
-      r.checks.fileOpenWorks = document.getElementById('code-view').dataset.editing === firstScript.path
-        && document.getElementById('code-view').textContent.includes('export default');
-      const filesBefore = doc.files.size;
-      newFile();
-      r.checks.fileCreateWorks = doc.files.size === filesBefore + 1 && document.querySelector(`.file-item[data-path="${fileState.open}"]`) !== null;
-      removeFile(fileState.open);
-      r.checks.fileDeleteWorks = doc.files.size === filesBefore;
+      // Functional: the working directory is a real folder on disk; the tree
+      // lists it, files open/edit/save through IPC, and create/delete/rename
+      // touch real paths (verified by reading back through the same IPC).
+      r.checks.workspaceIsRealDir = typeof fileState.dir === 'string' && fileState.dir.length > 2;
+      r.checks.projectNameShowsDir = document.getElementById('project-name').textContent === shortDir(fileState.dir);
+      await renderFiles();
+      r.checks.fileExplorerRenders = document.querySelectorAll('#file-tree .file-item').length >= 1;
+      const tdir = await lw().createDir('.selftest');
+      const tfile = await lw().createFile('.selftest/probe.js');
+      r.checks.fsCreateWorks = !!(tdir?.ok && tfile?.ok);
+      const w = await lw().writeFile('.selftest/probe.js', 'export const probe = 1;\n');
+      const rd = await lw().readFile('.selftest/probe.js');
+      r.checks.fsWriteReadRoundtrip = !!(w?.ok && rd?.ok && rd.value.includes('probe = 1'));
+      await openFile('.selftest/probe.js');
+      const cv = document.getElementById('code-view');
+      r.checks.fileOpenWorks = cv.dataset.editing === '.selftest/probe.js' && cv.textContent.includes('probe = 1');
+      cv.textContent = 'export const probe = 2;\n';
+      await saveOpenFile(cv);
+      const rd2 = await lw().readFile('.selftest/probe.js');
+      r.checks.fileSaveWritesDisk = !!(rd2?.ok && rd2.value.includes('probe = 2'));
+      const rn = await lw().renameFile('.selftest/probe.js', '.selftest/probe2.js');
+      r.checks.fsRenameWorks = !!(rn?.ok && rn.value === '.selftest/probe2.js');
+      const dl = await lw().deleteFile('.selftest');
+      r.checks.fsDeleteWorks = !!dl?.ok;
+      const gone = await lw().readFile('.selftest/probe2.js');
+      r.checks.fsDeleteVerified = !gone?.ok;
+      const esc = await lw().readFile('../outside.txt');
+      r.checks.pathEscapeBlocked = !esc?.ok && /escape/i.test(esc.error || '');
+      fileState.open = null; cv.dataset.editing = '';
+      await renderFiles();
 
-      // Functional: workspace switcher (AI-controllable) drives viewport mode.
-      switchWorkspace('ui');
-      r.checks.workspaceUiSwitchesTo2d = state.workspace === 'ui' && state.vp === '2d';
-      switchWorkspace('scene');
-      r.checks.workspaceSceneSwitchesTo3d = state.workspace === 'scene' && state.vp === '3d'
-        && document.querySelector('#workspace-seg [data-ws="scene"]').classList.contains('active');
+      // Functional: scene document persists into the working directory.
+      const sd = await lw().saveDoc('scene.loomweave.json', doc.serialize());
+      const ld = await lw().loadDoc('scene.loomweave.json');
+      r.checks.sceneDocPersists = !!(sd?.ok && ld?.ok && Array.isArray(ld.value?.entities) && ld.value.entities.some((e) => e.name === 'Hero'));
 
       // Visual: black theme - no blue cast in surfaces.
       const bg = getComputedStyle(document.body).backgroundColor;

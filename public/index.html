@@ -12,14 +12,14 @@
     <div class="tb-left">
       <span class="logo">LoomWeave</span>
       <span class="sep"></span>
-      <span id="project-name" class="muted">未命名项目</span>
+      <div class="ws-picker" title="工作目录 (真实磁盘文件夹，AI 可切换)">
+        <span class="ws-label">工作目录</span>
+        <span id="project-name" class="ws-name muted">未打开</span>
+        <button id="btn-recent-dirs" title="最近的工作目录">最近</button>
+        <button id="btn-open-dir" title="打开工作目录">打开</button>
+      </div>
     </div>
     <div class="tb-center">
-      <div class="seg" id="workspace-seg" title="工作空间 (AI 可切换)">
-        <button data-ws="scene" class="active">场景</button>
-        <button data-ws="ui">UI</button>
-        <button data-ws="assets">资源</button>
-      </div>
       <div class="seg" id="mode-seg">
         <button data-mode="edit" class="active" title="编辑模式">编辑</button>
         <button data-mode="preview" title="预览模式 (Play)">预览</button>
@@ -51,9 +51,10 @@
   <main id="workspace">
     <aside id="files" class="panel">
       <div class="panel-header">
-        <span>文件</span>
+        <span id="files-title">文件</span>
         <span class="panel-tools">
           <button id="btn-new-file" title="新建文件">+</button>
+          <button id="btn-new-dir" title="新建文件夹">D</button>
         </span>
       </div>
       <div id="file-tree" class="file-tree"></div>
