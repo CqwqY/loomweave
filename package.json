@@ -1,0 +1,52 @@
+{
+  "name": "loomweave",
+  "productName": "LoomWeave",
+  "version": "0.1.0",
+  "description": "Human-AI collaborative Three.js game/web editor: visual viewport tuning on one side, AIMCP agent code generation on the other, human-confirm-first conflict resolution, full code ownership.",
+  "license": "MIT",
+  "author": "Cai",
+  "type": "module",
+  "main": "electron/main.cjs",
+  "bin": {
+    "loomweave-mcp": "mcp/server.mjs"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "node scripts/build.mjs",
+    "build:exe": "node scripts/build.mjs && electron-builder --win --dir",
+    "build:exe:installer": "node scripts/build.mjs && electron-builder --win",
+    "start": "electron .",
+    "mcp": "node mcp/server.mjs"
+  },
+  "dependencies": {
+    "three": "0.187.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "electron": "45.8.2",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "dev.loomweave.editor",
+    "productName": "LoomWeave",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "electron/**/*",
+      "public/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "LoomWeave-${version}-${arch}.${ext}"
+    }
+  }
+}

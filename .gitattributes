@@ -1,0 +1,10 @@
+# Keep source and bundled vendor files as LF on every platform: the Electron
+# app and the vendored three.min.js are loaded as-is, and CRLF rewriting has
+# caused silent breakage on Windows checkouts.
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.png binary
+*.jpg binary
+*.ico binary
+*.zip binary

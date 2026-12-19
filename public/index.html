@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>LoomWeave</title>
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<div id="app">
+  <header id="topbar">
+    <div class="tb-left">
+      <span class="logo">LoomWeave</span>
+      <span class="sep"></span>
+      <span id="project-name" class="muted">未命名项目</span>
+    </div>
+    <div class="tb-center">
+      <div class="seg" id="mode-seg">
+        <button data-mode="edit" class="active" title="编辑模式">编辑</button>
+        <button data-mode="preview" title="预览模式 (Play)">预览</button>
+      </div>
+      <div class="seg" id="vp-seg">
+        <button data-vp="3d" class="active">3D</button>
+        <button data-vp="2d">2D</button>
+      </div>
+      <div class="seg" id="gizmo-seg">
+        <button data-gizmo="translate" class="active" title="移动 (W)">W</button>
+        <button data-gizmo="rotate" title="旋转 (E)">E</button>
+        <button data-gizmo="scale" title="缩放 (R)">R</button>
+        <button data-gizmo="rect" title="矩形变换 (T, UI)">T</button>
+      </div>
+      <div class="tb-actions">
+        <button id="btn-undo" title="撤销 (Ctrl+Z)">撤销</button>
+        <button id="btn-redo" title="重做 (Ctrl+Y)">重做</button>
+        <button id="btn-play" title="播放/暂停">播放</button>
+      </div>
+    </div>
+    <div class="tb-right">
+      <span id="ai-status" class="badge" title="AIMCP 连接状态">AI: 未连接</span>
+      <span id="ai-perm" class="badge" title="AI 权限等级">权限: 待确认</span>
+      <button id="btn-pending" title="待确认 AI 建议">待确认 <span id="pending-count" class="count">0</span></button>
+      <button id="btn-export" title="导出 Three.js 代码">导出代码</button>
+    </div>
+  </header>
+
+  <main id="workspace">
+    <aside id="hierarchy" class="panel">
+      <div class="panel-header">
+        <span>层级</span>
+        <span class="panel-tools">
+          <button id="btn-add-entity" title="添加实体">+</button>
+        </span>
+      </div>
+      <div class="layer-toggle">
+        <label><input type="checkbox" id="layer-world" checked /> 世界层</label>
+        <label><input type="checkbox" id="layer-ui" checked /> UI 层</label>
+      </div>
+      <div id="tree" class="tree"></div>
+    </aside>
+
+    <section id="viewport-wrap">
+      <canvas id="viewport"></canvas>
+      <div id="viewport-hud" class="hud">
+        <span id="hud-fps">-- fps</span>
+        <span id="hud-sel">未选中</span>
+      </div>
+      <div id="ai-overlay" class="ai-overlay hidden"></div>
+      <div id="toast" class="toast hidden"></div>
+    </section>
+
+    <aside id="inspector" class="panel">
+      <div class="panel-header">
+        <span>检查器</span>
+        <span class="panel-tools">
+          <button id="btn-add-comp" title="添加组件">+</button>
+        </span>
+      </div>
+      <div id="insp-body" class="insp-body">
+        <p class="empty">选中一个节点以编辑属性</p>
+      </div>
+    </aside>
+  </main>
+
+  <footer id="console" class="panel">
+    <div class="panel-header">
+      <div class="tabs">
+        <button data-tab="console" class="active">控制台</button>
+        <button data-tab="assets">资源</button>
+        <button data-tab="code">代码</button>
+      </div>
+      <button id="btn-collapse" title="折叠">收起</button>
+    </div>
+    <div id="console-body" class="tab-body">
+      <div id="log-list" class="log-list"></div>
+    </div>
+    <div id="assets-body" class="tab-body hidden">
+      <p class="empty">资源面板：Models / Textures / Materials / Scripts / Styles / Prefabs</p>
+    </div>
+    <div id="code-body" class="tab-body hidden">
+      <pre id="code-view" class="code-view"></pre>
+    </div>
+  </footer>
+</div>
+
+<script src="vendor/three.min.js"></script>
+<script type="module" src="editor.js"></script>
+</body>
+</html>
