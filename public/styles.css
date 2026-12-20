@@ -176,8 +176,11 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 
 /* Code editor pane: tabs on top, textarea + status below. */
 #editor-panel { background: var(--bg); }
-.editor-tabs { display: flex; height: 34px; flex: 0 0 34px; background: var(--bg2); border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none; }
-.editor-tabs::-webkit-scrollbar { display: none; }
+.editor-tabs { display: flex; height: 34px; flex: 0 0 34px; background: var(--bg2); border-bottom: 1px solid var(--border); overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; scrollbar-color: var(--border2) transparent; }
+.editor-tabs::-webkit-scrollbar { height: 6px; }
+.editor-tabs::-webkit-scrollbar-track { background: transparent; }
+.editor-tabs::-webkit-scrollbar-thumb { background: var(--border2); border-radius: 3px; }
+.editor-tabs::-webkit-scrollbar-thumb:hover { background: var(--dim); }
 .editor-tab {
   display: flex; align-items: center; gap: 6px; height: 100%; padding: 0 10px 0 12px;
   border: 0; border-right: 1px solid var(--border); background: transparent; color: var(--muted);

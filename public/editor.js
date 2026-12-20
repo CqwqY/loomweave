@@ -894,7 +894,26 @@ function renderTabs() {
   }
   const sub = document.getElementById('tab-code-name');
   if (sub) sub.textContent = activeTab ? baseName(activeTab) : '';
+  // Keep the active tab in view: with many tabs the bar scrolls, and the
+  // tab that just became active (click, close neighbour, Ctrl+W) must not sit
+  // outside the visible strip.
+  const activeEl = bar.querySelector('.editor-tab.active');
+  if (activeEl) {
+    const l = activeEl.offsetLeft, r = l + activeEl.offsetWidth;
+    if (l < bar.scrollLeft) bar.scrollLeft = l;
+    else if (r > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = r - bar.clientWidth;
+  }
 }
+// Mouse wheel over the tab strip scrolls it sideways (the strip is the one
+// place where a vertical wheel has no meaning). Shift+wheel already does this
+// natively; this makes the plain wheel work too.
+document.getElementById('editor-tabs').addEventListener('wheel', (e) => {
+  const bar = e.currentTarget;
+  if (bar.scrollWidth <= bar.clientWidth) return;
+  if (e.deltaY === 0) return;
+  e.preventDefault();
+  bar.scrollLeft += e.deltaY;
+}, { passive: false });
 
 function renderEditor() {
   const ta = codeEl();
