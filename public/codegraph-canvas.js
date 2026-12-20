@@ -68,6 +68,20 @@ export class CodeGraphCanvas {
     if (mode === 'functions') this._layoutFunctions();
     else this._layoutStatements();
     this.render();
+    // Statement boxes are measured from text, but inline inputs and hint
+    // lines make real boxes a few px taller than the estimate. Re-layout once
+    // from the rendered heights so siblings never overlap.
+    if (mode === 'statements') { this._remeasure(); this._layoutStatements(true); this.render(); }
+  }
+
+  // Record each rendered box's real height into _measured for the next pass.
+  _remeasure() {
+    this._measured = this._measured || new Map();
+    const k = this.view.scale || 1;
+    for (const [id, box] of this.nodeEls) {
+      const h = box.getBoundingClientRect().height / k;
+      if (h > 10) this._measured.set(id, h);
+    }
   }
 
   // ---- function level: layered by call depth ----------------------------
@@ -122,7 +136,7 @@ export class CodeGraphCanvas {
 
   // ---- statement level: structured flow -----------------------------------
 
-  _layoutStatements() {
+  _layoutStatements(fromMeasure = false) {
     const nodes = this.data.nodes;
     const byId = new Map(nodes.map((n) => [n.id, n]));
     const COMPOUND = new Set(['if', 'loop', 'switch', 'try']);
@@ -168,9 +182,17 @@ export class CodeGraphCanvas {
       const max = Math.max(24, Math.floor((NODE_W_MAX - RAIL * (depth + 1) - 60) / 7));
       // Measure the plain text of the phrase; inline inputs are wider than
       // the digits they replace, so count them as ~6 chars each.
-      const plain = String(n.phrase || n.header || n.text || '').replace(/\{\d+\}/g, '______');
+      const plain = String(n.phrase || n.header || n.text || '').replace(/\x01/g, '').replace(/\{\d+\}/g, '______');
       const lines = wrap(plain, max);
-      return { lines, h: HEAD_H + (lines.length - 1) * ROW_H + 10 };
+      // A condition slot is an input (18px) with a hint line under it (12px):
+      // the row it sits on is 30px instead of 18px. Count one such row per
+      // condition; a second condition on the same line is rare and covered by
+      // the min-height slack.
+      const condRows = n.slots?.some((s) => s.kind === 'condition' && s.hint) ? 1 : 0;
+      const estimate = HEAD_H + (lines.length - 1) * ROW_H + condRows * 16 + 10;
+      // Second pass: trust the rendered height over the estimate.
+      const h = fromMeasure ? (this._measured?.get(n.id) || estimate) : estimate;
+      return { lines, h };
     };
 
     // Place a statement and everything nested inside it.
@@ -284,7 +306,10 @@ export class CodeGraphCanvas {
     box.style.left = p.x + 'px';
     box.style.top = p.y + 'px';
     box.style.width = p.w + 'px';
-    box.style.height = p.h + 'px';
+    // min-height, not height: the box grows if the measured phrase was off by
+    // a line (an inline input wraps, a hint line lands on its own row). On the
+    // first (measuring) pass there is no floor so the real content height shows.
+    if (this._measured?.has(n.id)) box.style.minHeight = p.h + 'px';
     // Left rail: one label per arm, sitting at the top of the arm.
     if (isContainer) {
       const rail = el('div', 'cg-rail', box);
@@ -313,17 +338,23 @@ export class CodeGraphCanvas {
     this._wireNode(box, n, () => this.onSelect?.(n));
   }
 
-  // Render "text {0} text {1}" with each slot as an inline input.
+  // Render "text {0} text {1}" with each slot as an inline input, and
+  // \x01name\x01 marks (untranslated identifiers) as dimmed spans.
   _renderPhrase(code, n) {
     const text = n.phrase || n.header || n.text || '';
-    const parts = String(text).split(/(\{\d+\})/);
     const frag = document.createDocumentFragment();
+    const pushText = (str) => {
+      // Split on \x01...\x01 so unknown identifiers render dimmed.
+      const parts = str.split(/\x01([^\x01]*)\x01/);
+      for (let i = 0; i < parts.length; i++) {
+        if (i % 2 === 1) { const u = el('span', 'cg-unknown', frag, parts[i]); u.title = '未翻译的名称（可在 loomweave.lexicon.json 补充）'; }
+        else if (parts[i]) frag.appendChild(document.createTextNode(parts[i]));
+      }
+    };
+    const parts = String(text).split(/(\{\d+\})/);
     for (const part of parts) {
       const m = /^\{(\d+)\}$/.exec(part);
-      if (!m) {
-        if (part) frag.appendChild(document.createTextNode(part));
-        continue;
-      }
+      if (!m) { pushText(part); continue; }
       const ed = n.slots?.[Number(m[1])];
       if (!ed) { frag.appendChild(document.createTextNode(part)); continue; }
       const chip = el('label', 'cg-chip inline ' + (ed.kind || ''), frag);
@@ -332,6 +363,9 @@ export class CodeGraphCanvas {
       inp.value = String(ed.value).replace(/\s*\n\s*/g, ' ');
       inp.size = Math.max(1, Math.min(28, inp.value.length + 1));
       inp.dataset.editStart = ed.start; inp.dataset.editEnd = ed.end;
+      // Conditions show the translated reading underneath the raw input so
+      // the user reads "血量 ≤ 0" without hovering.
+      if (ed.kind === 'condition' && ed.hint) el('span', 'cg-chip-hint', chip, ed.hint);
       inp.addEventListener('pointerdown', (ev) => ev.stopPropagation());
       inp.addEventListener('dblclick', (ev) => ev.stopPropagation());
       inp.addEventListener('change', () => this.onEdit?.(n, inp.value, ed));

@@ -8,6 +8,7 @@
 // SourceFile writer applies edits back to those exact ranges.
 
 import { parse } from '../vendor-acorn/acorn.mjs';
+import { LEXICON, createLexicon } from './lexicon.js';
 
 function parseAst(src) {
   return parse(src, { ecmaVersion: 'latest', sourceType: 'module', allowAwaitOutsideFunction: true, allowReturnOutsideFunction: true });
@@ -141,14 +142,30 @@ const KIND_LABEL = { if: '如果', loop: '重复', return: '返回', throw: '抛
 // number / string / condition input.
 
 // Translate an expression to a phrase, pushing editable leaves into slots.
-// Returns a string that may contain {n} placeholders.
+// Returns a string that may contain {n} placeholders and \x01name\x01 marks
+// around identifiers the lexicon could not translate (rendered dimmed).
 function exprPhrase(n, src, slots, opts = {}) {
   if (!n) return '';
+  const lex = opts.lex || LEXICON;
   const t = (x) => src.slice(x.start, x.end).trim();
-  const sub = (x, o) => exprPhrase(x, src, slots, o);
+  const sub = (x) => exprPhrase(x, src, slots, opts);
   const slot = (x, kind, label) => { slots.push({ start: x.start, end: x.end, value: t(x), kind, label }); return `{${slots.length - 1}}`; };
+  // Identifier -> Chinese, or camel-split, or dimmed original.
+  const ident = (name) => {
+    const hit = lex.get(name);
+    if (hit) return hit;
+    const w = lex.words(name);
+    if (w) return w;
+    return `\x01${name}\x01`;
+  };
+  // Receiver of a member access, with known globals kept readable.
+  const recv = (x) => {
+    if (x.type === 'ThisExpression') return '自己';
+    if (x.type === 'Identifier' && (x.name === 'Math' || x.name === 'JSON' || x.name === 'Object' || x.name === 'Array' || x.name === 'console' || x.name === 'document' || x.name === 'window' || x.name === 'THREE')) return x.name;
+    return sub(x);
+  };
   switch (n.type) {
-    case 'Identifier': return n.name;
+    case 'Identifier': return ident(n.name);
     case 'Literal': {
       if (typeof n.value === 'string') return slot(n, 'string', '文本');
       if (typeof n.value === 'number') return slot(n, 'number', '数值');
@@ -162,9 +179,31 @@ function exprPhrase(n, src, slots, opts = {}) {
       return s;
     }
     case 'MemberExpression': {
-      const obj = n.object.type === 'ThisExpression' ? '自己' : sub(n.object);
-      if (n.computed) return `${obj}的[${sub(n.property)}]`;
-      return `${obj}.${n.property.name}`;
+      if (n.computed) {
+        // arr[i] -> 第 i 个; obj[key] -> 的[key]
+        if (n.object.type === 'Identifier' && n.property.type !== 'Literal') return `${sub(n.object)} 的第 ${sub(n.property)} 个`;
+        return `${sub(n.object)} 的[${sub(n.property)}]`;
+      }
+      const obj = recv(n.object);
+      const prop = n.property.name;
+      // Qualified lookup first (Math.min, hud.showStart), then bare member.
+      const recvText = src.slice(n.object.start, n.object.end);
+      const q = lex.project.has(`${recvText}.${prop}`) ? lex.get(`${recvText}.${prop}`) : null;
+      if (q) return q;
+      // Special-case well-known globals so Math.min reads as a whole word.
+      if (n.object.type === 'Identifier' && ['Math', 'JSON', 'Object', 'Array', 'console', 'document', 'window'].includes(n.object.name)) {
+        const g = lex.get(`${n.object.name}.${prop}`);
+        if (g) return g;
+      }
+      const m = lex.member(recvText, prop);
+      if (m) {
+        if (prop === 'length') return `${obj} 的长度`;
+        // Single-letter axes and short props read better without 的.
+        if (/^[xyzwrgb]$/.test(prop)) return `${obj}.${m}`;
+        return `${obj} 的${m}`;
+      }
+      // Unknown property: translate the name alone (camel-split or dimmed).
+      return `${obj}.${ident(prop)}`;
     }
     case 'ThisExpression': return '自己';
     case 'UnaryExpression': {
@@ -188,13 +227,33 @@ function exprPhrase(n, src, slots, opts = {}) {
     }
     case 'CallExpression': {
       const c = n.callee;
-      let name;
-      if (c.type === 'Identifier') name = c.name;
-      else if (c.type === 'MemberExpression') name = `${c.object.type === 'ThisExpression' ? '自己' : sub(c.object)}.${c.computed ? '[' + sub(c.property) + ']' : c.property.name}`;
-      else name = sub(c);
-      return `${name}(${(n.arguments || []).map((a) => sub(a)).join(', ')})`;
+      const args = (n.arguments || []).map((a) => sub(a)).join(', ');
+      // foo(a) -> 词典名(a); obj.method(a) -> obj 的 动作(a) / 全限定名(a)
+      if (c.type === 'Identifier') return `${ident(c.name)}(${args})`;
+      if (c.type === 'MemberExpression' && !c.computed) {
+        const recvText = src.slice(c.object.start, c.object.end);
+        const q = lex.get(`${recvText}.${c.property.name}`);
+        if (q) return `${q}(${args})`;
+        const obj = recv(c.object);
+        const m = lex.method(recvText, c.property.name);
+        if (m) {
+          // Three-style verbs (set/copy/add) read as "obj 的位置 设为(...)";
+          // if the receiver already ends in 的X, drop the extra 的.
+          if (m.style === 'of') return `${obj} ${m.text}(${args})`;
+          // k.has(x) -> k 包含 x; this.foo(x) -> 自己 foo(x)
+          if (c.object.type === 'ThisExpression') return `自己 ${m.text}(${args})`;
+          return `${obj} ${m.text}(${args})`;
+        }
+        return `${obj}.${ident(c.property.name)}(${args})`;
+      }
+      return `${sub(c)}(${args})`;
     }
-    case 'NewExpression': return `新建 ${sub(n.callee)}(${(n.arguments || []).map((a) => sub(a)).join(', ')})`;
+    case 'NewExpression': {
+      const args = (n.arguments || []).map((a) => sub(a)).join(', ');
+      const name = n.callee.type === 'Identifier' ? n.callee.name : (n.callee.property && n.callee.property.name) || '';
+      const ctor = lex.ctor(name) || lex.ctor(src.slice(n.callee.start, n.callee.end));
+      return `新建 ${ctor || ident(name || '对象')}(${args})`;
+    }
     case 'ConditionalExpression': return `${sub(n.test)} ? ${sub(n.consequent)} : ${sub(n.alternate)}`;
     case 'ArrayExpression': return `[${n.elements.map((e) => (e ? sub(e) : '')).join(', ')}]`;
     case 'ObjectExpression': return n.properties.length ? `{${n.properties.map((p) => (p.type === 'SpreadElement' ? '...' + sub(p.argument) : `${p.key ? (p.key.name || p.key.value) : sub(p.value)}${p.value ? ': ' + sub(p.value) : ''}`)).join(', ')}}` : '{}';
@@ -208,19 +267,19 @@ function exprPhrase(n, src, slots, opts = {}) {
 }
 
 // Phrase for one statement. Returns { text, slots } where text has {n} slots.
-function semanticPhrase(src, s) {
+function semanticPhrase(src, s, lex) {
   const slots = [];
   const t = (x) => src.slice(x.start, x.end).trim();
-  const sub = (x, o) => exprPhrase(x, src, slots, o);
+  const sub = (x) => exprPhrase(x, src, slots, { lex });
   switch (s.type) {
-    case 'IfStatement': return { text: `如果 ${condSlot(s.test, src, slots)}`, slots };
-    case 'WhileStatement': return { text: `当 ${condSlot(s.test, src, slots)} 时 重复`, slots };
-    case 'DoWhileStatement': return { text: `重复 … 直到 ${condSlot(s.test, src, slots)}`, slots };
+    case 'IfStatement': return { text: `如果 ${condSlot(s.test, src, slots, lex)}`, slots };
+    case 'WhileStatement': return { text: `当 ${condSlot(s.test, src, slots, lex)} 时 重复`, slots };
+    case 'DoWhileStatement': return { text: `重复 … 直到 ${condSlot(s.test, src, slots, lex)}`, slots };
     case 'ForOfStatement': return { text: `对 ${sub(s.right)} 里的每一个 ${sub(s.left)} 重复`, slots };
     case 'ForInStatement': return { text: `对 ${sub(s.right)} 里的每个键 ${sub(s.left)} 重复`, slots };
     case 'ForStatement': {
       const init = s.init ? sub(s.init) : '无';
-      const test = s.test ? condSlot(s.test, src, slots) : '一直';
+      const test = s.test ? condSlot(s.test, src, slots, lex) : '一直';
       const upd = s.update ? sub(s.update) : '无';
       return { text: `从 ${init} 开始，当 ${test} 时重复，每轮 ${upd}`, slots };
     }
@@ -246,12 +305,12 @@ function semanticPhrase(src, s) {
 // Whole expression as one editable slot (conditions). The slot's `value` is
 // the raw source (what gets written back); `hint` is the translated phrase
 // shown as the label so the user reads "非 自己.enabled" but edits the code.
-function condSlot(x, src, slots) {
+function condSlot(x, src, slots, lex) {
   // The hint is the condition translated with literals spelled out, so the
   // user reads "血量 ≤ 0" while the input box holds the raw expression.
   const inner = [];
   let hint = '';
-  try { hint = exprPhrase(x, src, inner); } catch { hint = ''; }
+  try { hint = exprPhrase(x, src, inner, { lex }); } catch { hint = ''; }
   hint = hint.replace(/\{(\d+)\}/g, (_, i) => (inner[Number(i)]?.value ?? ''));
   slots.push({ start: x.start, end: x.end, value: src.slice(x.start, x.end).trim(), kind: 'condition', label: '条件', hint });
   return `{${slots.length - 1}}`;
@@ -323,7 +382,8 @@ function headText(src, s) {
 // before pass 2 wires edges). Pass 2 lowers each statement with three pieces
 // of context: the id of what follows it, and the enclosing loop / breakable
 // construct for jumps.
-export function buildControlFlow(src, fn) {
+export function buildControlFlow(src, fn, opts = {}) {
+  const lex = opts.lex || LEXICON;
   const body = fn.ast && fn.ast.body;
   const nodes = [];
   const edges = [];
@@ -475,7 +535,7 @@ export function buildControlFlow(src, fn) {
     // `slots` (exact spans). Falls back to the raw header if translation
     // bails out on an exotic node.
     let phrase = null, slots = [];
-    try { const r = semanticPhrase(src, s); phrase = r.text; slots = r.slots; } catch (e) { phrase = null; if (process.env.LW_PHRASE_DEBUG) console.error("phrase fail", s.type, e.message); }
+    try { const r = semanticPhrase(src, s, lex); phrase = r.text; slots = r.slots; } catch (e) { phrase = null; if (process.env.LW_PHRASE_DEBUG) console.error('phrase fail', s.type, e.message); }
     nodes.push({
       id, kind, label: KIND_LABEL[kind] || kind, header: headText(src, s),
       phrase, slots,
@@ -570,7 +630,7 @@ export function buildFunctionGraph(src) {
 }
 
 // Kept for callers: statement graph is now the control-flow graph.
-export function buildStatementGraph(src, fn) { return buildControlFlow(src, fn); }
+export function buildStatementGraph(src, fn, opts) { return buildControlFlow(src, fn, opts); }
 
 // ---- source edits (used by the two-way sync) -------------------------------------------
 

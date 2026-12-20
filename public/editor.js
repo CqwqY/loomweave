@@ -5,6 +5,7 @@ import { LogicGraph } from '../src/graph.js';
 import { GraphCanvas } from './graph-canvas.js';
 import { CodeGraphCanvas } from './codegraph-canvas.js';
 import { buildFunctionGraph, buildStatementGraph, renameFunction, writeNodeEdit, applyEdits } from '../src/codeparse.js';
+import { createLexicon } from '../src/lexicon.js';
 import { Bridge } from '../src/bridge.js';
 
 const doc = new SceneDocument();
@@ -2162,6 +2163,7 @@ async function openScene(s, { devUrl, write } = {}) {
   live.config = r.value.config; live.origin = r.value.origin;
   live.activeScene = s?.id || null; live.error = null; live.mounted = false; live.handle = null;
   live.devUrl = devUrl || r.value.config?.devUrl || null;
+  await loadLexiconFile();
   await loadPreview();
   log(`打开场景 ${s ? s.name : entry} (${mode.toUpperCase()}${r.value.persisted ? ', 已写入 loomweave.project.json' : ''})`, 'ok');
   renderProjectHome();
@@ -3075,6 +3077,51 @@ function setGraphMode(mode) {
 }
 
 let codeGraphTimer = null;
+
+// Project lexicon for the semantic code graph. Three sources, later wins:
+//   1. `fieldSchema()` labels found in the open source (key -> label)
+//   2. `loomweave.lexicon.json` in the project root (name -> Chinese)
+//   3. nothing else yet: unknown names are dimmed in the graph.
+let projectLex = null;
+let projectLexSrc = '';
+function projectLexicon() {
+  // Cache key: every open tab's text plus the lexicon file.
+  const key = [...tabs.values()].map((t) => t.text).join('\n\x00') + JSON.stringify(lexiconFile);
+  if (projectLex && projectLexSrc === key) return projectLex;
+  const entries = {};
+  // fieldSchema: { key: 'speed', label: '移动速度', ... } in any open file.
+  for (const t of tabs.values()) for (const m of t.text.matchAll(/\{\s*key:\s*['"]([\w$]+)['"]\s*,\s*label:\s*['"]([^'"]+)['"]/g)) entries[m[1]] = m[2];
+  Object.assign(entries, lexiconFile);
+  projectLex = createLexicon(entries);
+  projectLexSrc = key;
+  return projectLex;
+}
+let lexiconFile = {};
+let lexiconLoading = null;
+// Fire-and-forget: read the project lexicon, invalidate the cache if it
+// changed, and let the caller re-render once it lands.
+function loadLexiconFile() {
+  if (lexiconLoading) return lexiconLoading;
+  lexiconLoading = (async () => {
+    const cfg = live.config || {};
+    const dir = (cfg.entryDir || '').replace(/\\/g, '/').replace(/\/$/g, '');
+    const path = (dir ? dir + '/' : '') + 'loomweave.lexicon.json';
+    const r = await lw().readFile(path).catch(() => null);
+    const text = r && r.ok ? r.value : (typeof r === 'string' ? r : null);
+    const next = {};
+    if (text) {
+      try { const obj = JSON.parse(text); if (obj && typeof obj === 'object') { delete obj._comment; Object.assign(next, obj); } }
+      catch (err) { log('词典文件解析失败: ' + err.message, 'warn'); }
+    }
+    if (JSON.stringify(next) !== JSON.stringify(lexiconFile)) {
+      lexiconFile = next;
+      projectLex = null;
+      if (Object.keys(next).length) log(`代码图词典已加载 (${Object.keys(next).length} 条)`, '');
+      if (state.view === 'graph' && graphMode === 'code') loadCodeGraph();
+    }
+  })().finally(() => { lexiconLoading = null; });
+  return lexiconLoading;
+}
 function scheduleCodeGraphRefresh() {
   clearTimeout(codeGraphTimer);
   codeGraphTimer = setTimeout(() => {
@@ -3086,6 +3133,7 @@ function scheduleCodeGraphRefresh() {
 
 function loadCodeGraph() {
   const cc = ensureCodeCanvas();
+  loadLexiconFile();
   const t = activeTab && tabs.get(activeTab);
   if (!t) {
     codeGraph = { file: null, mode: 'functions', fnId: null, data: { nodes: [], edges: [] }, src: '' };
@@ -3102,7 +3150,7 @@ function loadCodeGraph() {
     if (codeGraph.mode === 'statements' && wasFn) {
       const fn = buildFunctionGraph(src).functions.find((f) => f.id === wasFn);
       if (fn) {
-        codeGraph.data = buildStatementGraph(src, fn);
+        codeGraph.data = buildStatementGraph(src, fn, { lex: projectLexicon() });
         cc.setData(codeGraph.data, 'statements');
         if (prevMode !== 'statements') cc.fit();
         return renderGraphCrumb();
@@ -3692,12 +3740,21 @@ if (new URLSearchParams(location.search).has('selftest')) {
         const doN = g.nodes.find((n) => n.kind === 'loop' && /直到/.test(n.phrase || ''));
         const cont = g.nodes.find((n) => n.kind === 'continue');
         const ret = g.nodes.find((n) => n.kind === 'return');
-        r.checks.codeGraphPhraseIf = ifN?.phrase === '如果 {0}' && ifN.slots[0]?.kind === 'condition' && /item.price > 100 并且 n ≠ 0/.test(ifN.slots[0].hint);
-        r.checks.codeGraphPhraseFor = forN?.phrase === '对 list 里的每一个 item 重复';
+        const hintClean = (ifN?.slots[0]?.hint || '').replace(/\x01/g, '');
+        r.checks.codeGraphPhraseIf = ifN?.phrase === '如果 {0}' && ifN.slots[0]?.kind === 'condition' && /项\.price > 100 并且 n ≠ 0/.test(hintClean);
+        r.checks.codeGraphPhraseFor = forN?.phrase === '对 列表 里的每一个 item 重复';
         r.checks.codeGraphPhraseWhile = whileN?.phrase === '当 {0} 时 重复' && whileN.slots[0]?.value === 'total < 0';
         r.checks.codeGraphPhraseDoWhile = doN?.phrase === '重复 … 直到 {0}' && doN.slots[0]?.value === 'total > 10';
         r.checks.codeGraphPhraseContinue = cont?.phrase === '进入下一轮';
-        r.checks.codeGraphPhraseReturn = ret?.phrase === '返回 total';
+        r.checks.codeGraphPhraseReturn = ret?.phrase === '返回 总计';
+        // Lexicon: standard library + camel-split words translate; a project
+        // override (hud.showStart) wins over the split; unknown names are
+        // wrapped in \x01 so the canvas dims them.
+        const lexSrc = 'function f(o) { Math.min(a, b); hud.showStart(); player.spawnPoint.x; }';
+        const lex = createLexicon({ 'hud.showStart': '显示开始界面' });
+        const g2 = buildStatementGraph(lexSrc, buildFunctionGraph(lexSrc).functions[0], { lex });
+        const [c1, c2, c3] = g2.nodes.map((n) => n.phrase);
+        r.checks.codeGraphLexicon = c1 === '最小值(\x01a\x01, \x01b\x01)' && c2 === '显示开始界面()' && c3 === '玩家 的出生点.x';
         const lit = g.nodes.find((n) => n.slots.some((s) => s.kind === 'number' && s.value === '2'));
         r.checks.codeGraphLiteralSlot = !!lit && sample.slice(lit.slots.find((s) => s.value === '2').start, lit.slots.find((s) => s.value === '2').end) === '2';
         // Edit: write "3" over the "2" slot; everything else stays byte-identical.
