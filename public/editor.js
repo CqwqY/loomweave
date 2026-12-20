@@ -607,14 +607,14 @@ function renderCodeLinks(parent) {
     box.innerHTML = '<p class="empty">先打开一个代码文件</p>';
   } else {
     let funcs = [];
-    try { funcs = buildFunctionGraph(t.text).nodes; } catch { /* syntax errors: show nothing */ }
+    try { funcs = buildFunctionGraph(t.text).nodes.filter((f) => f.kind === 'function'); } catch { /* syntax errors: show nothing */ }
     if (!funcs.length) box.innerHTML = '<p class="empty">没有找到函数</p>';
     for (const f of funcs) {
       const row = document.createElement('div');
       row.className = 'code-link-row';
       const name = document.createElement('span');
       name.className = 'code-link-name';
-      name.textContent = f.name;
+      name.textContent = f.name + (f.exported ? ' (导出)' : '');
       name.title = `${f.name}(${f.params.join(', ')}) · 第 ${f.line} 行`;
       const toGraph = document.createElement('button');
       toGraph.textContent = '图';
@@ -1113,9 +1113,27 @@ async function closeTab(path, { force = false } = {}) {
   renderTabs(); renderEditor(); renderFiles();
 }
 
+// Leaving a working directory: every open tab belongs to the old root. Paths
+// are root-relative, so keeping them would make a later save write into the
+// new workspace under the same relative name. Unsaved edits cannot be
+// flushed once the root has moved, so they are reported and dropped.
+function closeAllTabs({ reason = '' } = {}) {
+  const dirty = [...tabs.entries()].filter(([, t]) => t.dirty).map(([p]) => p);
+  if (dirty.length) log(`${reason || '切换工作目录'}: 丢弃 ${dirty.length} 个未保存的文件 (${dirty.map(baseName).join(', ')})`, 'warn');
+  tabs.clear();
+  activeTab = null;
+  codeGraph = { file: null, mode: 'functions', fnId: null, data: { nodes: [], edges: [] }, src: '' };
+  if (codeCanvas) { codeCanvas.setData(codeGraph.data, 'functions'); codeCanvas.view = { x: 40, y: 24, scale: 1 }; codeCanvas._applyView(); }
+  projectLex = null; projectLexSrc = ''; lexiconFile = {};
+  if (state.view === 'code') setView('viewport');
+  renderTabs(); renderEditor(); renderGraphCrumb();
+}
+
 function renderTabs() {
   const bar = document.getElementById('editor-tabs');
   bar.innerHTML = '';
+  const sub = document.getElementById('tab-code-name');
+  if (sub) sub.textContent = activeTab ? baseName(activeTab) : '';
   if (!tabs.size) {
     const hint = document.createElement('div');
     hint.className = 'empty-hint';
@@ -1138,8 +1156,6 @@ function renderTabs() {
     el.addEventListener('auxclick', (ev) => { if (ev.button === 1) closeTab(path); });
     bar.appendChild(el);
   }
-  const sub = document.getElementById('tab-code-name');
-  if (sub) sub.textContent = activeTab ? baseName(activeTab) : '';
   // Keep the active tab in view: with many tabs the bar scrolls, and the
   // tab that just became active (click, close neighbour, Ctrl+W) must not sit
   // outside the visible strip.
@@ -1584,6 +1600,7 @@ async function initWorkspace() {
     // file tree, keep the window layout. Nothing is written to disk.
     await stopPreview({ silent: true });
     fileState.dir = null;
+    closeAllTabs({ reason: '关闭工作目录' });
     select(null);
     applyingRemote = true;
     doc.beginAction('closeWorkspace', { silent: true });
@@ -2064,6 +2081,9 @@ async function renderExampleCards() {
 function shortDir(p) { return p ? p.split(/[\\/]/).pop() : ''; }
 
 async function applyWorkspace(dir) {
+  // Tabs and the code graph belong to the previous root; clear them before
+  // the new directory is applied so nothing from it carries over.
+  closeAllTabs();
   fileState.dir = dir;
   hideWorkspaceHome();
   fileState.expanded = new Set(['']);
@@ -3148,7 +3168,7 @@ function loadCodeGraph() {
   codeGraph.file = activeTab;
   try {
     if (codeGraph.mode === 'statements' && wasFn) {
-      const fn = buildFunctionGraph(src).functions.find((f) => f.id === wasFn);
+      const fn = buildFunctionGraph(src, { lex: projectLexicon() }).functions.find((f) => f.id === wasFn);
       if (fn) {
         codeGraph.data = buildStatementGraph(src, fn, { lex: projectLexicon() });
         cc.setData(codeGraph.data, 'statements');
@@ -3157,7 +3177,7 @@ function loadCodeGraph() {
       }
       codeGraph.mode = 'functions';
     }
-    codeGraph.data = buildFunctionGraph(src);
+    codeGraph.data = buildFunctionGraph(src, { lex: projectLexicon() });
     cc.setData(codeGraph.data, 'functions');
   } catch (err) {
     log('代码解析失败: ' + err.message, 'err');
@@ -3168,6 +3188,16 @@ function loadCodeGraph() {
 }
 
 function drillIntoFunction(id) {
+  // A top-level statement with no callback has no body to drill into; open
+  // it in the code editor instead.
+  if (!id) {
+    const sel = codeGraph.data.nodes.find((n) => n.id === codeCanvas?.selected);
+    if (sel) jumpToCodeLine(sel.line);
+    return;
+  }
+  // Remember the view the user leaves, so coming back lands where they
+  // drilled in rather than wherever the inner graph was scrolled to.
+  if (!codeGraph.mode || codeGraph.mode !== 'statements') codeGraph.returnView = { ...(codeCanvas?.view || {}) };
   codeGraph.mode = 'statements';
   codeGraph.fnId = id;
   loadCodeGraph();
@@ -3179,6 +3209,12 @@ function backToFunctions() {
   codeGraph.mode = 'functions';
   codeGraph.fnId = null;
   loadCodeGraph();
+  // Restore the pan / zoom of the outer graph as it was on entry.
+  if (codeGraph.returnView && codeCanvas) {
+    codeCanvas.view = { ...codeGraph.returnView };
+    codeCanvas._applyView();
+    codeGraph.returnView = null;
+  }
 }
 
 // Focus the code editor at a 1-based line (used by the inspector links and
@@ -3765,6 +3801,42 @@ if (new URLSearchParams(location.search).has('selftest')) {
         // the if inside the same for body; do-while is at function top level.
         r.checks.codeGraphNesting = (ifN.depth === 1) && (whileN.depth === 1) && (doN.depth === 0);
         void byPhrase;
+        // Function level is an entry flow, not a list of anon_N boxes: the
+        // module body is top-level nodes, anonymous callbacks hang off the
+        // statement that registers them (with a trigger), named functions
+        // are the only function nodes, and the statement that runs the
+        // program is marked as the entry.
+        const entrySrc = [
+          'import { THREE } from "three";',
+          'export { THREE };',
+          'const SPAWNS = [[-1, 0], [1, 0]];',
+          'export async function mount({ mount } = {}) { mount(); }',
+          'if (typeof document !== \'undefined\') {',
+          '  fetch(\'./scene.json\').then((r) => r.json()).catch(() => {}).finally(() => mount());',
+          '}',
+        ].join('\n');
+        const eg = buildFunctionGraph(entrySrc);
+        const eTops = eg.nodes.filter((n) => n.kind === 'top');
+        const eFns = eg.nodes.filter((n) => n.kind === 'function');
+        const eEntry = eg.entry;
+        r.checks.codeGraphEntryFlow = !!eEntry && eEntry.isEntry && /^如果 /.test(eEntry.phrase)
+          && eEntry.callbacks.length === 3 && eEntry.callbacks.map((c) => c.trigger).join(',') === '完成后,出错时,最后'
+          && eFns.length === 1 && eFns[0].name === 'mount' && eFns[0].exported
+          && !eg.nodes.some((n) => /^anon_/.test(n.name || ''))
+          && eTops.length === 2 && /^设 SPAWNS = \{0\}$/.test(eTops[0].phrase) && eTops[0].slots[0]?.kind === 'value'
+          // A parameter shadowing the function name is not a recursive call.
+          && !eg.edges.some((e) => e.kind === 'call' && e.from === 'mount' && e.to === 'mount')
+          && eg.edges.some((e) => e.kind === 'call' && e.from === eEntry.id && e.to === 'mount');
+        r.checks.codeGraphEntryHint = /文档 ≠ 'undefined'/.test(String(eEntry.slots[0]?.hint || '').replace(/\x01/g, ''));
+        // The comment above a node is attached to it, and function titles
+        // carry a translated reading of the identifier.
+        const cSrc = '// Loads the level.\nconst LEVEL = 1;\n// Resets the round.\nfunction resetRound() { return 1; }\nresetRound();\n';
+        const cg = buildFunctionGraph(cSrc);
+        const cTop = cg.nodes.find((n) => n.kind === 'top' && /^设 LEVEL = /.test(n.phrase));
+        const cFn = cg.nodes.find((n) => n.kind === 'function');
+        const cCall = cg.nodes.find((n) => n.kind === 'top' && /resetRound\(\)/.test(n.text));
+        r.checks.codeGraphComments = cTop?.comment === 'Loads the level.' && cFn?.comment === 'Resets the round.' && cCall?.comment === '';
+        r.checks.codeGraphReading = cFn?.reading === '重置回合';
       }
 
       // Visual: black theme - no blue cast in surfaces.

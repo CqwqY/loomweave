@@ -1,9 +1,12 @@
 // Canvas for code-derived graphs.
 //
-// Function level: a layered call graph (callers left, callees right).
-// callees right); edges are bezier curves labelled with the callee name. The
-// layout is deterministic from the source, nodes cannot be dragged around
-// freely, but the whole canvas pans (drag / wheel) and zooms (ctrl+wheel).
+// Function level: the module body as an entry flow. Top-level statements
+// stack top to bottom on the left (the first one that actually runs is
+// badged "程序从这里开始"); anonymous callbacks the statement registers
+// are indented rows under it; named functions sit in a right column beside
+// the first statement that calls them, with call edges. The layout is
+// deterministic from the source, nodes cannot be dragged around freely, but
+// the whole canvas pans (drag / wheel) and zooms (ctrl+wheel).
 //
 // Statement level: a structured flow view, not a free node graph. Statements
 // stack vertically in source order, nested statements indent inside a C-shaped
@@ -68,10 +71,15 @@ export class CodeGraphCanvas {
     if (mode === 'functions') this._layoutFunctions();
     else this._layoutStatements();
     this.render();
-    // Statement boxes are measured from text, but inline inputs and hint
-    // lines make real boxes a few px taller than the estimate. Re-layout once
-    // from the rendered heights so siblings never overlap.
-    if (mode === 'statements') { this._remeasure(); this._layoutStatements(true); this.render(); }
+    // Boxes with inline inputs and hint lines are a few px taller than the
+    // text estimate. Re-layout once from the rendered heights so siblings
+    // never overlap (both levels have such boxes).
+    if (this.data.nodes.some((n) => n.slots?.length || n.callbacks?.length)) { this._remeasure(); this._relayout(); this.render(); }
+  }
+
+  _relayout() {
+    if (this.mode === 'functions') this._layoutFunctions();
+    else this._layoutStatements(true);
   }
 
   // Record each rendered box's real height into _measured for the next pass.
@@ -84,54 +92,93 @@ export class CodeGraphCanvas {
     }
   }
 
-  // ---- function level: layered by call depth ----------------------------
+  // ---- function level: entry flow ----------------------------------------
+  //
+  // Not a call-depth graph. The left column is the module body top to
+  // bottom, so the first thing the eye finds is where the program starts
+  // (badged). Anonymous callbacks hang off the statement that registers them
+  // as indented rows ("完成后", "每帧"). Named functions sit in a right
+  // column, each placed beside the first statement that calls it, with a
+  // call edge from caller to callee.
 
   _layoutFunctions() {
     const nodes = this.data.nodes;
     const edges = this.data.edges;
     const byId = new Map(nodes.map((n) => [n.id, n]));
-    // Depth = longest path from a root (a function nobody calls). Callees sit
-    // to the right of their callers so the eye follows call direction.
-    const depth = new Map(nodes.map((n) => [n.id, 0]));
-    const calledBy = new Map(nodes.map((n) => [n.id, []]));
-    for (const e of edges) if (byId.has(e.from) && byId.has(e.to)) calledBy.get(e.to).push(e.from);
-    // Topological relaxation (bounded; cycles in call graphs are legal).
-    for (let pass = 0; pass < nodes.length; pass++) {
-      let changed = false;
-      for (const n of nodes) {
-        let d = 0;
-        for (const from of calledBy.get(n.id)) d = Math.max(d, (depth.get(from) || 0) + 1);
-        if (d > depth.get(n.id)) { depth.set(n.id, d); changed = true; }
+    const tops = nodes.filter((n) => n.kind === 'top');
+    const fns = nodes.filter((n) => n.kind === 'function');
+    const TOP_W = NODE_W + 80;
+    const FN_W = NODE_W;
+    const GAP = 90;
+    const CB_INDENT = 18;
+    const ENTRY_H = 26;
+    const hasEntry = tops.some((n) => n.isEntry);
+
+    const wrap = (text, max) => {
+      const out = [];
+      for (const raw of String(text || '').split('\n')) {
+        let line = raw;
+        while (line.length > max) { let cut = line.lastIndexOf(' ', max); if (cut < max * 0.5) cut = max; out.push(line.slice(0, cut)); line = line.slice(cut).trimStart(); }
+        out.push(line);
       }
-      if (!changed) break;
-    }
-    const cols = new Map();
-    for (const n of nodes) {
-      const d = Math.min(depth.get(n.id), 8);
-      if (!cols.has(d)) cols.set(d, []);
-      cols.get(d).push(n);
-    }
-    // Column x is a running cursor: a depth with many functions is split
-    // into sub-columns so no column grows taller than the viewport can show
-    // at a readable zoom. Callers stay left of callees.
+      return out;
+    };
     const pos = new Map();
-    const MAX_COL_H = 720;
-    let x = 0;
-    const sortedDepths = [...cols.keys()].sort((a, b) => a - b);
-    for (const d of sortedDepths) {
-      const list = cols.get(d).sort((a, b) => (a.line || 0) - (b.line || 0));
-      let y = 0;
-      for (const n of list) {
-        const rows = 1 + (n.params?.length ? 1 : 0) + 1;
-        const h = HEAD_H + rows * ROW_H + 8;
-        if (y > 0 && y + h > MAX_COL_H) { y = 0; x += NODE_W + 80; }
-        pos.set(n.id, { x, y, w: NODE_W, h, depth: d });
-        y += h + LINE_GAP;
-      }
-      x += NODE_W + 80;
+
+    // Left column: top-level statements in source order.
+    let y = hasEntry ? ENTRY_H : 0;
+    for (const n of tops) {
+      const plain = String(n.phrase || n.text || '').replace(/\x01/g, '').replace(/\{\d+\}/g, '______');
+      const lines = wrap(plain, Math.floor((TOP_W - 60) / 7));
+      const condRows = n.slots?.some((s) => s.kind === 'condition' && s.hint) ? 1 : 0;
+      // Callback rows: one per anonymous function registered by this statement.
+      const cbRows = (n.callbacks || []).length;
+      const est = HEAD_H + Math.max(0, lines.length - 1) * ROW_H + condRows * 16 + cbRows * ROW_H + 10;
+      const h = this._measured?.get(n.id) || est;
+      pos.set(n.id, { x: 0, y, w: TOP_W, h, lines, headerH: HEAD_H, callbacks: n.callbacks || [], cbIndent: CB_INDENT, kind: 'top' });
+      y += h + LINE_GAP;
+    }
+    const leftH = y;
+
+    // Right column: functions. Place each beside its first caller (top-level
+    // caller preferred, since that column is the spine), then resolve any
+    // vertical overlap by pushing down.
+    const callsInto = new Map(fns.map((f) => [f.id, []]));
+    for (const e of edges) if (e.kind === 'call' && byId.has(e.from) && callsInto.has(e.to)) callsInto.get(e.to).push(e.from);
+    const wantY = new Map();
+    for (const f of fns) {
+      const callers = callsInto.get(f.id) || [];
+      const topCaller = callers.find((id) => byId.get(id)?.kind === 'top');
+      const anchor = topCaller || callers[0];
+      const ap = anchor && pos.get(anchor);
+      const rows = 1 + (f.params?.length ? 1 : 0) + 1 + (f.callbacks?.length || 0);
+      const h = this._measured?.get(f.id) || (HEAD_H + rows * ROW_H + 8);
+      wantY.set(f.id, { y: ap ? ap.y : leftH, h, anchor });
+    }
+    fns.sort((a, b) => (a.line || 0) - (b.line || 0));
+    let x = TOP_W + GAP;
+    let cy = 0;
+    // Functions with a top-level caller keep their anchor; those without
+    // stack under the module body.
+    const anchored = fns.filter((f) => wantY.get(f.id).anchor && byId.get(wantY.get(f.id).anchor)?.kind === 'top');
+    const loose = fns.filter((f) => !anchored.includes(f));
+    const placed = [];
+    for (const f of anchored) {
+      const w = wantY.get(f.id);
+      let fy = w.y;
+      for (const p of placed) if (fy < p.y + p.h + LINE_GAP && fy + w.h + LINE_GAP > p.y) fy = p.y + p.h + LINE_GAP;
+      pos.set(f.id, { x, y: fy, w: FN_W, h: w.h, kind: 'function' });
+      placed.push(pos.get(f.id));
+    }
+    cy = Math.max(leftH, ...placed.map((p) => p.y + p.h + LINE_GAP), 0);
+    for (const f of loose) {
+      const w = wantY.get(f.id);
+      pos.set(f.id, { x, y: cy, w: FN_W, h: w.h, kind: 'function' });
+      cy += w.h + LINE_GAP;
     }
     this._pos = pos;
     this._edges = edges.filter((e) => pos.has(e.from) && pos.has(e.to));
+    this._entry = hasEntry ? tops.find((n) => n.isEntry) : null;
   }
 
   // ---- statement level: structured flow -----------------------------------
@@ -278,24 +325,81 @@ export class CodeGraphCanvas {
 
   _renderFunctionNode(n) {
     const p = this._pos.get(n.id);
+    if (n.kind === 'top') return this._renderTopNode(n, p);
     const box = el('div', 'gnode cgnode fn' + (this.selected === n.id ? ' selected' : ''), this.gNodes);
     box.dataset.id = n.id;
     box.style.left = p.x + 'px';
     box.style.top = p.y + 'px';
     box.style.width = p.w + 'px';
     const head = el('div', 'gnode-head', box);
+    if (n.exported) el('span', 'cg-kind', head, '导出');
+    // Title: the translated reading ("重置回合") with the raw identifier
+    // under it, so the node says what it does without losing the link to
+    // the code. The input stays for renaming.
+    if (n.reading) el('span', 'cg-title cg-reading', head, n.reading);
     if (n.edit) {
-      const input = el('input', 'cg-edit', head, n.name || '(anonymous)');
+      const input = el('input', 'cg-edit' + (n.reading ? ' sub' : ''), head, n.name || '(anonymous)');
       input.dataset.editKey = n.edit.key;
+      input.title = n.reading ? n.name : '';
       input.addEventListener('pointerdown', (ev) => ev.stopPropagation());
       input.addEventListener('dblclick', (ev) => ev.stopPropagation());
       input.addEventListener('change', () => this.onEdit?.(n, input.value));
-    } else el('span', 'cg-title', head, n.name || '(anonymous)');
+    } else el('span', 'cg-title' + (n.reading ? ' sub' : ''), head, n.name || '(anonymous)');
     el('span', 'gtag', head, 'L' + (n.line || '?'));
     const body = el('div', 'gnode-body', box);
     if (n.params && n.params.length) el('div', 'grow', body, '(' + n.params.join(', ') + ')');
     el('div', 'cg-calls', body, `${n.calledBy || 0} 处被调 / ${n.callCount || 0} 处调用`);
+    this._renderComment(body, n);
+    if (n.callbacks?.length) this._renderCallbacks(box, n, n.callbacks);
     this._wireNode(box, n, () => this.onDrill?.(n));
+  }
+
+  // The source comment above a node, shown as a dim line so the graph
+  // carries the explanations the author wrote next to the code.
+  _renderComment(parent, n) {
+    if (!n.comment) return null;
+    return el('div', 'cg-comment', parent, n.comment);
+  }
+
+  // Callback rows under a node: the anonymous functions it registers.
+  // Event callbacks read "当 resize", object-property callbacks ("targets:
+  // () => enemies") read as the property name.
+  _renderCallbacks(box, n, cbs) {
+    const list = el('div', 'cg-callbacks', box);
+    for (const c of cbs) {
+      const row = el('div', 'cg-callback', list);
+      el('span', 'cg-cb-trigger' + (c.kind === 'prop' ? ' prop' : ''), row, c.trigger ? (c.kind === 'prop' ? c.trigger : `当 ${c.trigger}`) : '回调');
+      const params = c.fn && c.fn.params && c.fn.params.length ? '(' + c.fn.params.join(', ') + ')' : '()';
+      el('span', 'cg-cb-params', row, params);
+      el('span', 'gtag', row, 'L' + (c.line || '?'));
+      row.addEventListener('pointerdown', (ev) => { ev.stopPropagation(); this.select(n.id); });
+      row.addEventListener('dblclick', (ev) => { ev.stopPropagation(); this.onDrill?.(c.name); });
+    }
+    return list;
+  }
+
+  // A top-level statement of the module body, with its callbacks as
+  // indented rows underneath the phrase. Double-click drills into the first
+  // callback (the arrow function), since that is the behaviour this
+  // statement registers; single click selects.
+  _renderTopNode(n, p) {
+    const tag = ({ '如果': 'if', '设': 'decl', '执行': 'expr', '导出': 'export', '默认导出': 'export' })[n.label] || 'expr';
+    const box = el('div', 'gnode cgnode top tag-' + tag + (this.selected === n.id ? ' selected' : ''), this.gNodes);
+    box.dataset.id = n.id;
+    box.style.left = p.x + 'px';
+    box.style.top = p.y + 'px';
+    box.style.width = p.w + 'px';
+    if (this._measured?.has(n.id)) box.style.minHeight = p.h + 'px';
+    if (n.isEntry) el('div', 'cg-entry-badge', box, '程序从这里开始');
+    const head = el('div', 'gnode-head', box);
+    el('span', 'cg-kind', head, n.label || '执行');
+    const code = el('code', 'cg-code', head);
+    this._renderPhrase(code, n);
+    el('span', 'gtag', head, 'L' + (n.line || '?'));
+    this._renderComment(box, n);
+    const cbs = n.callbacks || [];
+    if (cbs.length) this._renderCallbacks(box, n, cbs);
+    this._wireNode(box, n, () => this.onDrill?.(cbs[0]?.name || null));
   }
 
   _renderStatementNode(n) {
@@ -325,6 +429,7 @@ export class CodeGraphCanvas {
     const code = el('code', 'cg-code', head);
     this._renderPhrase(code, n);
     el('span', 'gtag', head, 'L' + (n.line || '?'));
+    this._renderComment(box, n);
     // Older `edits` (literal chips) are folded behind a toggle; conditions
     // are already inline in the phrase, so only literals land here.
     const lits = (n.edits || []).filter((e) => e.key !== 'condition');
@@ -402,14 +507,40 @@ export class CodeGraphCanvas {
   _renderCallEdge(e) {
     const a = this._pos.get(e.from), b = this._pos.get(e.to);
     if (!a || !b) return;
+    const sel = this.selected === e.id;
+    // Sequential flow between neighbouring module-body statements: a short
+    // connector in the gap between the boxes.
+    if (e.kind === 'next') {
+      if (Math.abs(b.y - (a.y + a.h)) > 14) return;
+      const x = a.x + 12;
+      ns('path', { d: `M ${x} ${a.y + a.h} L ${x} ${b.y}`, class: 'graph-edge flow next' }, this.gEdges);
+      ns('path', { d: this._arrow(x, b.y - 1, 'down'), class: 'cg-arrow' }, this.gEdges);
+      return;
+    }
     const y1 = a.y + HEAD_H / 2, y2 = b.y + HEAD_H / 2;
-    const x1 = a.x + a.w, x2 = b.x;
-    const dx = Math.max(40, (x2 - x1) * 0.5);
-    const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
-    ns('path', { d, class: 'graph-edge call' + (this.selected === e.id ? ' selected' : ''), 'data-from': e.from, 'data-to': e.to }, this.gEdges);
+    if (b.x > a.x + a.w) {
+      // Caller left, callee right: bezier from the caller's right edge.
+      const x1 = a.x + a.w, x2 = b.x;
+      const dx = Math.max(40, (x2 - x1) * 0.5);
+      const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+      ns('path', { d, class: 'graph-edge call' + (sel ? ' selected' : ''), 'data-from': e.from, 'data-to': e.to }, this.gEdges);
+      ns('path', { d: this._arrow(x2, y2, 'right'), class: 'cg-arrow' }, this.gEdges);
+      if (e.label) {
+        const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+        const t = ns('text', { x: mx, y: my - 4, class: 'cg-edge-label', 'data-from': e.from, 'data-to': e.to }, this.gEdges);
+        t.textContent = e.label;
+      }
+      return;
+    }
+    // Same column (function calls function): loop out to the left of the
+    // column and back in, so the edge never crosses a box.
+    const lane = a.x - 26 - (Math.abs(a.y - b.y) % 3) * 8;
+    const x1 = a.x, x2 = b.x;
+    const d = `M ${x1} ${y1} C ${lane} ${y1}, ${lane} ${y2}, ${x2} ${y2}`;
+    ns('path', { d, class: 'graph-edge call' + (sel ? ' selected' : ''), 'data-from': e.from, 'data-to': e.to }, this.gEdges);
+    ns('path', { d: this._arrow(x2, y2, 'right'), class: 'cg-arrow' }, this.gEdges);
     if (e.label) {
-      const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
-      const t = ns('text', { x: mx, y: my - 4, class: 'cg-edge-label', 'data-from': e.from, 'data-to': e.to }, this.gEdges);
+      const t = ns('text', { x: lane - 4, y: (y1 + y2) / 2, class: 'cg-edge-label', 'text-anchor': 'end', 'data-from': e.from, 'data-to': e.to }, this.gEdges);
       t.textContent = e.label;
     }
   }

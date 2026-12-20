@@ -104,6 +104,8 @@ const WORDS = {
   dead: '死亡', death: '死亡', spawn: '出生', respawn: '重生', hitbox: '碰撞盒', collider: '碰撞体', solid: '实心', box: '盒子',
   bounds: '边界', min: '最小', max: '最大', range: '范围', limit: '上限', count: '数量', total: '总计', index: '索引', idx: '索引',
   dom: '页面元素', el: '元素', element: '元素', root: '根', body: '主体', head: '头部', ui: '界面', btn: '按钮', button: '按钮',
+  document: '文档', globalThis: '全局', json: 'JSON 数据', fetch: '请求',
+  from: '来自', to: '到', with: '带有', without: '不带', register: '注册', playing: '播放中', running: '运行中', paused: '已暂停', owner: '所属',
   overlay: '覆盖层', panel: '面板', menu: '菜单', screen: '屏幕', window: '窗口', view: '视图', viewport: '视口', canvas: '画布',
   event: '事件', events: '事件', listener: '监听器', handler: '处理函数', callback: '回调', fn: '函数', func: '函数', callback: '回调',
   loop: '循环', anim: '动画', animation: '动画', frame: '帧', fps: '帧率', elapsed: '已过时间', duration: '时长', delay: '延迟',
@@ -221,7 +223,8 @@ export function createLexicon(project = {}) {
     for (let i = 0; i < parts.length; i++) {
       const w = lower[i];
       if (PREP[w] && i + 1 < parts.length) { out.push(PREP[w]); translated++; continue; }
-      const hit = WORDS[w];
+      // Plural of a known noun reads as the noun (colliders -> 碰撞体).
+      const hit = WORDS[w] ?? (w.length > 3 && /s$/.test(w) ? WORDS[w.slice(0, -1)] : undefined);
       if (hit !== undefined) { out.push(hit); translated++; }
       else out.push(parts[i]);
     }

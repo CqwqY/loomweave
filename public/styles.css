@@ -786,3 +786,23 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .cg-arrow { fill: var(--dim); stroke: none; }
 .cgnode.fn .gnode-head { font-weight: 600; }
 .cgnode.fn { cursor: pointer; }
+/* function level: module body as entry flow */
+.cgnode.top { cursor: pointer; }
+.cgnode.top > .gnode-head { border-radius: 5px 5px 0 0; }
+.cgnode.top.tag-if > .gnode-head, .cgnode.top.tag-expr > .gnode-head { border-left: 3px solid var(--accent); }
+.cg-entry-badge { font: 10px/16px var(--font-ui, "Segoe UI", "Microsoft YaHei", sans-serif; font-weight: 600; color: var(--accent); background: var(--bg2); border-bottom: 1px solid var(--border); border-radius: 5px 5px 0 0; padding: 0 10px; letter-spacing: .3px; }
+.cgnode.top:has(.cg-entry-badge) > .gnode-head { border-radius: 0; }
+.cg-callbacks { border-top: 1px dashed var(--border2); padding: 3px 0 4px; }
+.cg-callback { display: flex; align-items: center; gap: 6px; padding: 0 10px 0 18px; font: 11px/18px Consolas, monospace; color: var(--muted); cursor: pointer; }
+.cg-callback:hover { color: var(--fg); background: var(--bg4); }
+.cg-cb-trigger { flex: none; font: 10px/16px var(--font-ui, "Segoe UI", "Microsoft YaHei", sans-serif; color: var(--pending); background: var(--bg4); border-radius: 3px; padding: 0 5px; }
+.cg-cb-params { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cg-cb-trigger.prop { color: var(--muted); background: transparent; border: 1px dashed var(--border2); }
+.cg-comment { padding: 3px 10px 5px; font: 10px/14px var(--font-ui, "Segoe UI", "Microsoft YaHei", sans-serif); color: var(--dim); white-space: pre-wrap; word-break: break-word; }
+.gnode-head { flex-wrap: wrap; }
+.cg-reading { flex: 1 1 100%; font-family: var(--font-ui, "Segoe UI", "Microsoft YaHei", sans-serif); font-size: 12px; font-weight: 600; }
+.cg-edit.sub, .cg-title.sub { flex: 1 1 100%; font-size: 10px; font-weight: 400; color: var(--dim); }
+.cgnode.fn .cg-edit.sub { border: 0; background: transparent; padding: 0 4px; }
+.cgnode.fn .cg-edit.sub:hover { background: var(--bg4); }
+.cg-callback .gtag { font-size: 9px; }
+.cg-chip.inline.value .cg-chip-input { color: var(--warn); max-width: 220px; }

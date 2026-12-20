@@ -14,6 +14,44 @@ function parseAst(src) {
   return parse(src, { ecmaVersion: 'latest', sourceType: 'module', allowAwaitOutsideFunction: true, allowReturnOutsideFunction: true });
 }
 
+// Comments in the file as { start, end, line, block, text }, in order.
+function parseComments(src) {
+  const out = [];
+  parse(src, { ecmaVersion: 'latest', sourceType: 'module', allowAwaitOutsideFunction: true, allowReturnOutsideFunction: true, onComment: out, locations: true });
+  for (const c of out) {
+    c.line = c.loc.start.line;
+    c.text = String(c.value || '').split('\n').map((l) => l.replace(/^\s*\*\s?/, '').trim()).filter(Boolean).join(' ');
+  }
+  return out;
+}
+
+// The comment that documents a node: the run of comment lines directly above
+// it (same indentation or less, no blank line between) or a trailing comment
+// on its own line. Returned as one line of text, or ''.
+function leadingComment(src, node, comments) {
+  if (!comments || !comments.length || !node) return '';
+  const nodeLine = lineOf(src, node.start);
+  const srcIndent = (pos) => { const ls = src.lastIndexOf('\n', pos - 1) + 1; return /^\s*/.exec(src.slice(ls, pos))[0].length; };
+  const indent = srcIndent(node.start);
+  // Walk comments backwards from the node's line, collecting a contiguous
+  // block that ends on the line just above and is not indented deeper.
+  const picked = [];
+  let expect = nodeLine - 1;
+  for (let i = comments.length - 1; i >= 0; i--) {
+    const c = comments[i];
+    const endLine = lineOf(src, c.end);
+    if (endLine > nodeLine) continue;
+    if (endLine !== expect) { if (picked.length) break; if (endLine < expect - 1) break; continue; }
+    if (srcIndent(c.start) > indent) { if (picked.length) break; continue; }
+    if (!c.text) { if (picked.length) break; expect = endLine - 1; continue; }
+    picked.unshift(c);
+    expect = endLine - 1;
+    if (c.line < endLine) break; // a multi-line block comment is one unit
+  }
+  const text = picked.map((c) => c.text).join(' ');
+  return text.length > 160 ? text.slice(0, 157) + '...' : text;
+}
+
 function lineOf(src, pos) {
   let n = 1;
   for (let i = 0; i < pos; i++) if (src[i] === '\n') n++;
@@ -79,9 +117,14 @@ export function parseFunctions(src) {
       // methods as Property, both wrapping a FunctionExpression.
       else if ((parent.type === 'MethodDefinition' || parent.type === 'Property') && parent.key && (parent.key.name || parent.key.value)) name = String(parent.key.name || parent.key.value);
     }
+    // A function that is the value of an object-literal property
+    // ({ targets: () => enemies }) is a callback registered on that object,
+    // not a named function of the module; class methods are real methods.
+    const propValue = isAnon && parent && parent.type === 'Property' && parent.value === n;
     found.push({
       id: name,
       name,
+      kind: propValue ? 'callback' : 'function',
       params: paramNames(n.params),
       start,
       end: n.end,
@@ -291,7 +334,15 @@ function semanticPhrase(src, s, lex) {
       const kw = '设';
       const decls = s.declarations.map((d) => {
         const name = d.id.type === 'Identifier' ? d.id.name : sub(d.id);
-        return d.init ? `${kw} ${name} = ${sub(d.init)}` : `${kw} ${name}`;
+        if (!d.init) return `${kw} ${name}`;
+        // An array / object literal is one editable value, not a dozen number
+        // chips: "设 出生点 = [[-15, -15], ...]" with one box for the list.
+        if (d.init.type === 'ArrayExpression' || d.init.type === 'ObjectExpression') {
+          const v = src.slice(d.init.start, d.init.end);
+          slots.push({ start: d.init.start, end: d.init.end, value: v.trim(), kind: 'value', label: '值' });
+          return `${kw} ${name} = {${slots.length - 1}}`;
+        }
+        return `${kw} ${name} = ${sub(d.init)}`;
       });
       return { text: decls.join('; '), slots };
     }
@@ -299,6 +350,9 @@ function semanticPhrase(src, s, lex) {
     case 'SwitchStatement': return { text: `看 ${sub(s.discriminant)} 是哪种情况`, slots };
     case 'TryStatement': return { text: '尝试执行', slots };
     case 'EmptyStatement': return { text: '（空）', slots };
+    // A class at module level is a type definition, not a step; its methods
+    // are function nodes of their own, so the body is not repeated here.
+    case 'ClassDeclaration': return { text: `定义类 ${s.id ? s.id.name : '（匿名）'}${s.superClass ? ' 继承 ' + sub(s.superClass) : ''}`, slots };
     default: return { text: t(s), slots };
   }
 }
@@ -388,6 +442,8 @@ export function buildControlFlow(src, fn, opts = {}) {
   const nodes = [];
   const edges = [];
   const fns = parseFunctions(src);
+  const comments = parseComments(src);
+  const stmtComments = new Map(); // ast statement -> its leading comment
   const byName = new Map(fns.map((f) => [f.name, f.id]));
   const idOf = new Map();       // ast node -> graph id
   const parentOf = new Map();   // ast node -> parent ast node
@@ -503,6 +559,8 @@ export function buildControlFlow(src, fn, opts = {}) {
   for (const s of order) {
     const id = idOf.get(s);
     const kind = stmtKind(s);
+    // The comment just above this statement (if any) explains the step.
+    stmtComments.set(s, leadingComment(src, s, comments));
     const calls = parseCalls(src, s.start, s.end, fn).filter((c) => byName.has(c.name) && byName.get(c.name) !== fn.id && ownsCall.get(c.start) === s);
     // depth = number of enclosing compound statements
     let depth = 0; for (let p = parentOf.get(s); p; p = parentOf.get(p)) if (isBranch(p) || isLoop(p)) depth++;
@@ -542,6 +600,7 @@ export function buildControlFlow(src, fn, opts = {}) {
       text: src.slice(s.start, s.end).trim(),
       line: lineOf(src, s.start),
       start: s.start, end: s.end, depth,
+      comment: stmtComments.get(s) || '',
       calls: calls.map((c) => ({ name: c.name, receiver: c.receiver })),
       edits,
       edit: edits[0] || null
@@ -601,32 +660,167 @@ export function buildControlFlow(src, fn, opts = {}) {
 
 // ---- graph builders ---------------------------------------------------------------------
 
-export function buildFunctionGraph(src) {
+// Build the file-level graph. Two kinds of nodes:
+//   - entry   : top-level statements and exported functions, in source order.
+//               This is "where the program starts": module body first, then
+//               the functions it hands to the host (mount / main / default).
+//   - function: named functions declared anywhere, linked by calls.
+// Anonymous callbacks (arrow functions passed to addEventListener / then /
+// setAnimationLoop) are NOT nodes of their own; they hang off the statement
+// that registers them as `callbacks` so the flow reads "当 resize 时 -> ...".
+export function buildFunctionGraph(src, { lex = LEXICON } = {}) {
+  const ast = parseAst(src);
   const fns = parseFunctions(src);
-  const byName = new Map(fns.map((f) => [f.name, f.id]));
-  const nodes = fns.map((f) => ({
-    id: f.id, name: f.name, params: f.params, line: f.line,
-    start: f.start, end: f.end, declEnd: f.declEnd,
-    bodyStart: f.bodyStart, bodyEnd: f.bodyEnd,
-    callCount: 0, calledBy: 0,
-    edit: f.edit
-  }));
+  const comments = parseComments(src);
+  const byName = new Map(fns.map((f) => [f.name, f]));
+  const nodes = [];
   const edges = [];
-  for (const f of fns) {
-    const calls = parseCalls(src, f.bodyStart, f.bodyEnd, f);
-    const seen = new Set();
-    for (const c of calls) {
-      const to = byName.get(c.name);
-      if (!to || to === f.id || seen.has(to)) continue;
-      seen.add(to);
-      edges.push({ id: `call_${f.id}_${c.name}_${c.start}`, from: f.id, to, line: c.line, start: c.start, end: c.end, label: c.receiver ? `${c.receiver}.${c.name}` : c.name });
-      const callee = nodes.find((x) => x.id === to);
-      if (callee) callee.calledBy++;
-    }
-    const node = nodes.find((x) => x.id === f.id);
-    if (node) node.callCount = seen.size;
+
+  // Named functions only (anon_N and object-property callbacks are not
+  // nodes of their own; see collectCallbacks).
+  const named = fns.filter((f) => f.kind !== 'callback' && !/^anon_\d+$/.test(f.name));
+  const fnNodes = new Map();
+  for (const f of named) {
+    const exported = ast.body.some((s) => s.type === 'ExportNamedDeclaration' && s.declaration && s.declaration.start === f.start)
+      || ast.body.some((s) => s.type === 'ExportDefaultDeclaration' && s.declaration && s.declaration.start === f.start);
+    const n = {
+      id: f.id, kind: 'function', name: f.name, params: f.params, line: f.line,
+      start: f.start, end: f.end, declEnd: f.declEnd, bodyStart: f.bodyStart, bodyEnd: f.bodyEnd,
+      callCount: 0, calledBy: 0, exported, edit: f.edit, callbacks: [],
+      label: exported ? '函数 · 导出' : '函数', _fn: f,
+      comment: leadingComment(src, f.ast, comments),
+      // Reading name: the identifier translated (dictionary / camel-split),
+      // so resetRound reads "重置回合"; null when nothing translates.
+      reading: null,
+    };
+    { const r = lex.words(f.name) || lex.get(f.name); n.reading = r || null; }
+    // Callbacks registered inside this function's body (not nested in a named
+    // function) hang off it, same as top-level statements. Only those with a
+    // readable trigger: an inline arrow passed to map / sort has none and
+    // would just be noise on a long function.
+    n.callbacks = collectCallbacks(f.ast.body, src, lex, fns)
+      .filter((c) => c.start > f.bodyStart && c.end < f.bodyEnd && c.trigger && !/^(每个|保留满足)$/.test(c.trigger));
+    nodes.push(n);
+    fnNodes.set(f, n);
   }
-  return { nodes, edges, functions: fns };
+
+  // Top-level statements (module body), excluding the function declarations
+  // themselves, imports/exports of them, and the bare `export {}` lines.
+  const fnStarts = new Set(fns.map((f) => f.start));
+  const fnEnds = new Set(fns.map((f) => f.end));
+  const topNodes = [];
+  for (const s of ast.body) {
+    const isFnDecl = s.type === 'FunctionDeclaration' || (s.type === 'ExportNamedDeclaration' && s.declaration?.type === 'FunctionDeclaration') || (s.type === 'ExportDefaultDeclaration' && /Function/.test(s.declaration?.type || ''));
+    if (isFnDecl) continue;
+    if (s.type === 'ImportDeclaration') continue;
+    if (s.type === 'ExportNamedDeclaration' && !s.declaration) continue; // export { THREE }
+    // const foo = () => {} / export default function () {} already appear as
+    // a function node; do not list the declaration a second time.
+    const decl = s.declaration || s;
+    if (decl.type === 'VariableDeclaration' && fnStarts.has(decl.declarations[0]?.init?.start)) continue;
+    const start = s.type === 'ExportNamedDeclaration' || s.type === 'ExportDefaultDeclaration' ? (s.declaration?.start ?? s.start) : s.start;
+    const end = s.type === 'ExportNamedDeclaration' || s.type === 'ExportDefaultDeclaration' ? (s.declaration?.end ?? s.end) : s.end;
+    const text = src.slice(start, end).trim();
+    let phrase = null, slots = [];
+    try { const r = semanticPhrase(src, s, lex); phrase = r.text; slots = r.slots; } catch { phrase = null; }
+    const id = `top_${start}`;
+    const node = {
+      id, kind: 'top', name: text.split('\n')[0].slice(0, 40), phrase, slots, text,
+      line: lineOf(src, start), start, end, depth: 0,
+      callCount: 0, calledBy: 0, exported: false, edit: null, callbacks: [],
+      comment: leadingComment(src, { start }, comments),
+      label: s.type === 'ExportNamedDeclaration' ? '导出' : s.type === 'ExportDefaultDeclaration' ? '默认导出' : s.type === 'VariableDeclaration' ? '设' : s.type === 'IfStatement' ? '如果' : s.type === 'ExpressionStatement' ? '执行' : s.type,
+    };
+    // Anonymous callbacks registered by this statement.
+    node.callbacks = collectCallbacks(s, src, lex, fns);
+    nodes.push(node);
+    topNodes.push(node);
+  }
+
+  // Edges: top-level flow (next), calls (top -> function, function -> function).
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  for (let i = 0; i < topNodes.length - 1; i++) {
+    // A top-level statement ending in an unconditional return / throw stops flow.
+    if (/^(return|throw)\b/.test(topNodes[i].text)) continue;
+    edges.push({ id: `top_${i}`, from: topNodes[i].id, to: topNodes[i + 1].id, kind: 'next', label: '' });
+  }
+  // Every identifier a function's parameters bind (incl. destructuring and
+  // defaults), so a call to a shadowed name is not mistaken for recursion.
+  const boundNames = (fn) => {
+    const out = new Set();
+    for (const p of fn.ast?.params || []) walk(p, null, (n) => { if (n.type === 'Identifier') out.add(n.name); });
+    return out;
+  };
+  const addCalls = (fromNode, fromStart, fromEnd) => {
+    const calls = parseCalls(src, fromStart, fromEnd, null);
+    const seen = new Set();
+    // A parameter that shadows a function name (mount({ mount })) makes the
+    // call inside the body refer to the parameter, not to this function.
+    const shadowed = fromNode._fn ? boundNames(fromNode._fn) : new Set();
+    for (const c of calls) {
+      const f = byName.get(c.name);
+      if (!f || !fnNodes.has(f) || (f.start >= fromStart && f.end <= fromEnd)) continue; // self / nested decl
+      if (shadowed.has(c.name)) continue;
+      const to = fnNodes.get(f).id;
+      if (seen.has(to)) continue;
+      seen.add(to);
+      edges.push({ id: `call_${fromNode.id}_${c.name}_${c.start}`, from: fromNode.id, to, line: c.line, start: c.start, end: c.end, kind: 'call', label: c.receiver ? `${c.receiver}.${c.name}` : c.name });
+      byId.get(to).calledBy++;
+    }
+    fromNode.callCount = seen.size;
+  };
+  for (const n of nodes) {
+    if (n.kind === 'top') addCalls(n, n.start, n.end);
+    else addCalls(n, n.bodyStart, n.bodyEnd);
+    delete n._fn;
+  }
+  // Where the program starts: the first top-level statement that is not a
+  // bare declaration (imports / constants only set things up). If every top
+  // statement is a declaration (a library module), there is no entry and the
+  // view just lists what the module exports.
+  const entry = topNodes.find((n) => !/^(const|let|var|export\s*\{)/.test(n.text) && n.callCount > 0)
+    || topNodes.find((n) => !/^(const|let|var|export\s*\{)/.test(n.text))
+    || null;
+  if (entry) entry.isEntry = true;
+  topNodes.forEach((n, i) => { n.order = i; });
+  return { nodes, edges, functions: fns, top: topNodes, entry };
+}
+
+// Anonymous functions inside statement `s` (not nested inside another named
+// function): each becomes { name, phrase, line, start, end, trigger }.
+function collectCallbacks(s, src, lex, allFns) {
+  const out = [];
+  const fns = allFns || parseFunctions(src);
+  walk(s, null, (n, parent) => {
+    if (!isFunction(n) || !n.body) return;
+    const isNamed = (n.id && n.id.name) || (n.key && (n.key.name || n.key.value));
+    if (isNamed) return;
+    const f = fns.find((x) => x.start === n.start && x.bodyStart === n.body.start);
+    // const foo = () => {} is a named function node, not a callback.
+    if (f && f.kind !== 'callback' && !/^anon_\d+$/.test(f.name)) return;
+    // Trigger: the event name passed next to the callback, if any.
+    let trigger = '';
+    let kind = 'event';
+    if (parent && parent.type === 'Property' && parent.key) { trigger = String(parent.key.name || parent.key.value || ''); kind = 'prop'; }
+    if (parent && parent.type === 'CallExpression') {
+      const args = parent.arguments || [];
+      const idx = args.indexOf(n);
+      const ev = args[idx - 1];
+      const m = parent.callee && parent.callee.property && parent.callee.property.name;
+      // Promise / loop hooks name the callback by method; an event listener
+      // by the event name passed next to it. Method wins so fetch(url).then()
+      // reads "完成后", not the URL.
+      const byMethod = { then: '完成后', catch: '出错时', finally: '最后', setAnimationLoop: '每帧', map: '每个', filter: '保留满足', forEach: '每个' };
+      if (byMethod[m]) trigger = byMethod[m];
+      else if (ev && ev.type === 'Literal' && typeof ev.value === 'string') trigger = ev.value;
+    }
+    out.push({
+      name: f ? f.name : 'anon', line: lineOf(src, n.start), start: n.start, end: n.end,
+      bodyStart: n.body.start, bodyEnd: n.body.end, trigger, kind,
+      fn: f,
+    });
+  });
+  return out;
 }
 
 // Kept for callers: statement graph is now the control-flow graph.
