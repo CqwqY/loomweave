@@ -149,6 +149,8 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .tabbar-tools button.run { background: var(--accent2); border-color: var(--accent2); color: #0a0a0a; font-weight: 600; }
 .tabbar-tools button.run:hover { background: #ffffff; color: #0a0a0a; }
 .tabbar-tools button.running { border-color: var(--ok); color: var(--ok); background: transparent; }
+.tabbar-tools button.hidden { display: none; }
+.tabbar-tools button.scene.open { border-color: var(--accent); color: var(--accent); }
 
 #center-body { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .center-pane { flex: 1; display: flex; flex-direction: column; min-height: 0; min-width: 0; }
@@ -538,6 +540,8 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 }
 .preview-bar button { font-size: 11px; padding: 1px 8px; border: 1px solid var(--border); color: var(--muted); }
 .preview-bar button:hover { color: var(--fg); border-color: var(--border2); }
+.preview-bar button.playing { border-color: var(--ok); color: var(--ok); }
+.preview-bar button.hidden { display: none; }
 #preview-status.on { color: var(--ok); }
 #preview-status.err { color: var(--err); }
 

@@ -23,6 +23,13 @@ function post(type, detail) {
 // own world, so `h` is the project's real object graph with live prototypes.
 contextBridge.executeInMainWorld({
   func: () => {
+    // Plain-data copy: anything that crosses back to the isolated world must be
+    // JSON-able (prototypes are stripped by the bridge anyway).
+    const plain = (v) => {
+      if (v == null || typeof v === 'number' || typeof v === 'boolean' || typeof v === 'string') return v;
+      try { return JSON.parse(JSON.stringify(v)); } catch { return String(v); }
+    };
+    const inferType = (v) => typeof v === 'number' ? 'number' : typeof v === 'boolean' ? 'bool' : (typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v)) ? 'color' : (v != null && typeof v === 'object') ? 'json' : 'text';
     const desc = (h) => ({
       mode: h.mode || (h.scene ? '3d' : h.canvas ? '2d' : 'unknown'),
       hasScene: !!h.scene, hasCamera: !!h.camera, hasRenderer: !!h.renderer,
@@ -37,6 +44,91 @@ contextBridge.executeInMainWorld({
     };
     window.__loomweave = {
       listObjects: () => Object.keys(window.__lw?.objects || {}),
+      // Which capability the project handed over (plain data for the editor).
+      capabilities: () => {
+        const h = window.__lw || {};
+        return {
+          fields: typeof h.fields === 'function',
+          getField: typeof h.getField === 'function',
+          setField: typeof h.setField === 'function',
+          save: typeof h.save === 'function',
+          select: typeof h.select === 'function',
+          create: typeof h.create === 'function',
+          remove: typeof h.remove === 'function',
+          // Play mode: the project takes over pointer/keyboard for gameplay and
+          // the editor suspends selection, gizmo and orbit until it ends.
+          play: typeof h.setRunning === 'function',
+          three: !!h.THREE
+        };
+      },
+      setRunning: (on) => {
+        const h = window.__lw;
+        if (!h || typeof h.setRunning !== 'function') return null;
+        try { return h.setRunning(!!on); } catch { return null; }
+      },
+      isPlaying: () => {
+        const h = window.__lw;
+        if (!h || typeof h.isPlaying !== 'function') return null;
+        try { return !!h.isPlaying(); } catch { return null; }
+      },
+      // Test hook: is an element with this id currently shown (not display:none)?
+      evalHudVisible: (id) => {
+        const el = document.getElementById(String(id || 'fps-hud'));
+        if (!el) return false;
+        return getComputedStyle(el).display !== 'none' && el.style.display !== 'none';
+      },
+      // Editable field schema for one object: [{ key, label, type, value, options? }].
+      // The project's `fields(id)` decides what is editable; LoomWeave only
+      // renders and writes it back. Unknown/complex values are sent as JSON text.
+      describe: (id) => {
+        const h = window.__lw;
+        const o = h?.objects?.[id];
+        if (!o || typeof h.fields !== 'function') return null;
+        try {
+          const list = h.fields(id, o);
+          if (!Array.isArray(list)) return null;
+          return list.map((f) => {
+            const value = typeof h.getField === 'function' ? h.getField(id, f.key, o) : (o.userData && o.userData[f.key]);
+            return { key: String(f.key), label: String(f.label || f.key), type: f.type || inferType(value), options: Array.isArray(f.options) ? f.options : undefined, value: plain(value), fid: f.fid ? String(f.fid) : undefined };
+          });
+        } catch (e) { return null; }
+      },
+      // Write one custom field. Returns the new value (re-read) or null on failure.
+      writeField: (id, key, value) => {
+        const h = window.__lw;
+        const o = h?.objects?.[id];
+        if (!o || !h || typeof h.setField !== 'function') return null;
+        try {
+          const ok = h.setField(id, key, value, o);
+          if (ok === false) return null;
+          const back = typeof h.getField === 'function' ? h.getField(id, key, o) : (o.userData && o.userData[key]);
+          return plain(back);
+        } catch (e) { return null; }
+      },
+      // Ask the project to persist its own data (server, file, ...).
+      saveProject: async () => {
+        const h = window.__lw;
+        if (typeof h?.save !== 'function') return { supported: false };
+        try { const r = await h.save(); return { supported: true, ok: r !== false, detail: plain(r) }; } catch (e) { return { supported: true, ok: false, error: String(e && e.message || e) }; }
+      },
+      // External selection: tell the project which object LoomWeave selected.
+      selectObject: (id) => {
+        const h = window.__lw;
+        if (typeof h?.select !== 'function') return false;
+        try { h.select(id || null); return true; } catch { return false; }
+      },
+      // Add / remove objects through the project's own constructor so the
+      // new object is a real one (record + mesh), not a bare Three node.
+      createObject: (kind, fields) => {
+        const h = window.__lw;
+        if (typeof h?.create !== 'function') return null;
+        try { const id = h.create(kind, fields || {}); return id == null ? null : String(id); } catch { return null; }
+      },
+      removeObject: (id) => {
+        const h = window.__lw;
+        if (typeof h?.remove !== 'function') return false;
+        try { return h.remove(id) !== false; } catch { return false; }
+      },
       read: (id) => {
         const o = window.__lw?.objects?.[id];
         if (!o) return null;

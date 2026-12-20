@@ -296,7 +296,8 @@ function drawOverlay() {
     if (overlayPushTimer) return;
     overlayPushTimer = setTimeout(() => {
       overlayPushTimer = null;
-      const shape = buildOverlayShape() || { lines: [], hits: [] };
+      // Play mode: no selection frame / gizmo over the running game.
+      const shape = live.playing ? { lines: [], hits: [] } : (buildOverlayShape() || { lines: [], hits: [] });
       const fp = JSON.stringify(shape);
       if (fp === overlayLastShape) return;
       overlayLastShape = fp;
@@ -668,18 +669,39 @@ function renderInspector() {
   for (const c of e.components.values()) {
     const g = document.createElement('details');
     g.className = 'insp-group';
-    g.innerHTML = `<summary>${c.type}</summary>`;
+    g.open = true;
+    // Project-declared fields: the schema (label, type, options) comes from
+    // the running project; this component is a mirror and must not be removed.
+    const isLive = c.type === 'LiveFields';
+    const schema = isLive ? (e.liveSchema || {}) : {};
+    g.innerHTML = `<summary>${isLive ? '项目字段' : c.type}</summary>`;
     const fields = document.createElement('div');
     fields.className = 'fields';
     for (const [k, val] of Object.entries(c.fields)) {
       let input;
-      if (typeof val === 'number') input = numberInput(val, (nv) => { doc.setField(id, c.id, k, nv, { source: 'human' }); onFieldChanged(id); });
-      else if (typeof val === 'boolean') {
+      const s = schema[k] || {};
+      const t = s.type || (typeof val === 'number' ? 'number' : typeof val === 'boolean' ? 'bool' : (typeof val === 'string' && /^#[0-9a-fA-F]{6}$/.test(val)) ? 'color' : 'text');
+      if (t === 'select' && Array.isArray(s.options)) {
+        input = document.createElement('select');
+        for (const o of s.options) { const op = document.createElement('option'); op.value = String(o); op.textContent = String(o); if (String(val) === String(o)) op.selected = true; input.appendChild(op); }
+        input.addEventListener('change', () => { doc.setField(id, c.id, k, input.value, { source: 'human' }); onFieldChanged(id); });
+      } else if (t === 'json') {
+        input = document.createElement('textarea');
+        input.className = 'insp-json';
+        input.rows = 3;
+        input.value = typeof val === 'string' ? val : JSON.stringify(val, null, 1);
+        input.addEventListener('change', () => {
+          let v = input.value;
+          try { v = JSON.parse(input.value); } catch { /* keep as text */ }
+          doc.setField(id, c.id, k, v, { source: 'human' }); onFieldChanged(id);
+        });
+      } else if (t === 'number') input = numberInput(Number(val), (nv) => { doc.setField(id, c.id, k, nv, { source: 'human' }); onFieldChanged(id); });
+      else if (t === 'bool') {
         input = document.createElement('input');
         input.type = 'checkbox';
-        input.checked = val;
+        input.checked = !!val;
         input.addEventListener('change', () => { doc.setField(id, c.id, k, input.checked, { source: 'human' }); onFieldChanged(id); });
-      } else if (typeof val === 'string' && /^#[0-9a-fA-F]{6}$/.test(val)) {
+      } else if (t === 'color') {
         input = document.createElement('input');
         input.type = 'color';
         input.value = val;
@@ -687,20 +709,22 @@ function renderInspector() {
       } else {
         input = document.createElement('input');
         input.type = 'text';
-        input.value = val == null ? '' : String(val);
+        input.value = val == null ? '' : (typeof val === 'object' ? JSON.stringify(val) : String(val));
         input.addEventListener('change', () => { doc.setField(id, c.id, k, input.value, { source: 'human' }); onFieldChanged(id); });
       }
-      const r = fieldRow(FIELD_LABELS[k] || k, input, `fld_${c.id.slice(4)}_${k}`, c.pending);
+      const r = fieldRow(s.label || FIELD_LABELS[k] || k, input, s.fid || `fld_${c.id.slice(4)}_${k}`, c.pending);
       if (c.suggestions && k in c.suggestions) r.appendChild(suggestBar(id, c.id, k, c.suggestions[k]));
       fields.appendChild(r);
     }
-    const actions = document.createElement('div');
-    actions.className = 'comp-actions';
-    const rm = document.createElement('button');
-    rm.textContent = '移除组件';
-    rm.onclick = () => { doc.removeComponent(e.id, c.id); renderInspector(); rebuildViews(); };
-    actions.appendChild(rm);
-    fields.appendChild(actions);
+    if (!isLive) {
+      const actions = document.createElement('div');
+      actions.className = 'comp-actions';
+      const rm = document.createElement('button');
+      rm.textContent = '移除组件';
+      rm.onclick = () => { doc.removeComponent(e.id, c.id); renderInspector(); rebuildViews(); };
+      actions.appendChild(rm);
+      fields.appendChild(actions);
+    }
     g.appendChild(fields);
     body.appendChild(g);
   }
@@ -1693,7 +1717,8 @@ const live = {
   handle: null,        // { mode, hasScene, ... } reported by the preview
   mounted: false,
   error: null,
-  devUrl: null
+  devUrl: null,
+  playing: false       // project is in play mode: it owns the pointer, the editor's pick/gizmo/orbit are suspended
 };
 
 async function refreshProject() {
@@ -1786,9 +1811,17 @@ async function onPreviewMessage(type, detail) {
   if (type === 'error') { live.error = String(detail || ''); setPreviewStatus('项目报错: ' + live.error.slice(0, 120), 'err'); log(`[项目错误] ${live.error}`, 'err'); return; }
   if (type === 'click') { handleLiveClick(detail); return; }
   if (type === 'mounted') {
-    live.mounted = true; live.handle = detail || {}; live.error = null;
+    live.mounted = true; live.handle = detail || {}; live.error = null; live.playing = false;
     setPreviewStatus(`已连接 (${detail?.mode || live.config?.mode || ''}): scene=${detail?.hasScene ? 'y' : 'n'} camera=${detail?.hasCamera ? 'y' : 'n'} canvas=${detail?.hasCanvas ? 'y' : 'n'} objects=${detail?.hasObjects ? 'y' : 'n'}`, 'on');
     log(`项目已挂载 LoomWeave: ${JSON.stringify(detail)}`, 'ok');
+    // Play mode is opt-in: only a project that exposes setRunning() gets the
+    // play button, so a plain Three.js scene never shows a logic-run control.
+    liveExec('capabilities').then((caps) => {
+      live.caps = caps || {};
+      document.getElementById('btn-play').classList.toggle('hidden', !caps?.play);
+    }).catch(() => { document.getElementById('btn-play').classList.add('hidden'); });
+    renderPlayButton();
+    renderSceneButton();
     try {
       renderProjectHome();
       // Apply the user's render scale to the project's renderer. Independent
@@ -1812,9 +1845,11 @@ async function onPreviewMessage(type, detail) {
 async function syncLiveIntoDoc() {
   const ids = await liveExec('listObjects');
   if (!ids || !ids.length) { log('项目没有登记 objects（在 mountLoomWeave 里传 objects:{id:obj}）', ''); return; }
+  const caps = await liveExec('capabilities').catch(() => null);
+  live.caps = caps || {};
   applyingRemote = true;
   doc.beginAction('syncLive', { silent: true });
-  let added = 0, updated = 0;
+  let added = 0, updated = 0, withFields = 0;
   for (const oid of ids) {
     const eid = 'ent_live_' + oid.replace(/[^a-z0-9_]+/gi, '_').toLowerCase();
     const data = await liveExec('read', oid);
@@ -1829,12 +1864,28 @@ async function syncLiveIntoDoc() {
     if (data.rotation) doc.setTransform(eid, 'rotation', data.rotation.map(Number), { source: 'live' });
     if (data.scale) doc.setTransform(eid, 'scale', data.scale.map(Number), { source: 'live' });
     if (data.bounds) e.liveBounds = data.bounds;
+    // Custom fields the project declares for this object (schema is the
+    // project's; LoomWeave only mirrors and writes back). They live on a
+    // generic component so the inspector, AI suggestions and MCP treat them
+    // like any other field.
+    if (caps?.fields) {
+      const schema = await liveExec('describe', oid);
+      if (schema && schema.length) {
+        let comp = [...e.components.values()].find((c) => c.type === 'LiveFields');
+        if (!comp) { try { comp = doc.addComponent(eid, 'LiveFields', {}); } catch { comp = null; } }
+        if (comp) {
+          e.liveSchema = Object.fromEntries(schema.map((f) => [f.key, { label: f.label, type: f.type, options: f.options, fid: f.fid }]));
+          for (const f of schema) doc.setField(eid, comp.id, f.key, f.value, { source: 'live' });
+          withFields++;
+        }
+      }
+    }
     updated++;
   }
   doc.endAction();
   applyingRemote = false;
   rebuildViews(); renderTree();
-  log(`已镜像 ${ids.length} 个项目对象到层级 (新增 ${added}, 更新 ${updated})`, 'ok');
+  log(`已镜像 ${ids.length} 个项目对象到层级 (新增 ${added}, 更新 ${updated}${withFields ? `, 自定义字段 ${withFields}` : ''})`, 'ok');
 }
 
 // Write a transform change back to the project. Called from the inspector.
@@ -2024,6 +2075,9 @@ function endLiveDrag() {
 let overlayDragging = null;
 async function onLiveInput(d) {
   if (!live.mounted) return;
+  // Play mode: the project owns the pointer (pointer lock, its own HUD).
+  // Everything the editor would do with this event is suspended.
+  if (live.playing) return;
   const nx = ((d.x / Math.max(1, d.w)) * 2) - 1;
   const ny = -((d.y / Math.max(1, d.h)) * 2) + 1;
   if (d.type === 'pointerdown') {
@@ -2082,8 +2136,29 @@ function initProjectHome() {
   };
   document.getElementById('btn-preview-reload').onclick = () => { if (live.activeScene || live.mounted) loadPreview(); };
   document.getElementById('btn-preview-detach').onclick = () => stopPreview();
-  // Run / external browser: the embedded browser is the preview; the external
-  // one opens the same URL in the user's default browser.
+  // Play mode: hand the pointer to the project (pointer lock + its HUD) and
+  // suspend the editor's selection / gizmo / orbit until the round ends or
+  // Play (logic run): hand the pointer to the project (pointer lock + its
+  // HUD) and suspend the editor's selection / gizmo / orbit until the round
+  // ends or the user presses stop. The project stays mounted, so the
+  // hierarchy and inspector keep working; only pointer consumption stops.
+  // Edit mode is a clean cut: no game UI, no game logic, no interaction.
+  document.getElementById('btn-play').onclick = async () => {
+    if (!live.mounted) return;
+    if (live.playing) { await endPlay('用户停止'); return; }
+    const caps = live.caps || await liveExec('capabilities').catch(() => null);
+    if (!caps?.play) { toast('项目不支持播放 (需要在 mount 里提供 setRunning)'); return; }
+    select(null);
+    const r = await liveExec('setRunning', true);
+    if (r == null) { toast('项目拒绝进入播放'); return; }
+    live.playing = true;
+    renderPlayButton();
+    setPreviewStatus('播放中 - Esc 暂停 / 停止键回到编辑', 'on');
+    log('播放：项目逻辑运行中，编辑器的选择与移动已暂停', 'ok');
+  };
+  // Scene open/close: the embedded browser shows (or hides) the project's
+  // real scene inside the editor. This is NOT a run toggle; game logic is
+  // controlled by the play button and stays idle while the scene is open.
   document.getElementById('btn-preview-browser').onclick = () => {
     if (live.mounted || live.activeScene) { stopPreview(); return; }
     if (live.scenes.length) openScene(live.scenes[0]);
@@ -2119,7 +2194,35 @@ function initProjectHome() {
   };
 }
 
+function renderPlayButton() {
+  const b = document.getElementById('btn-play');
+  b.classList.toggle('running', !!live.playing);
+  b.innerHTML = live.playing ? '&#9632; 停止' : '&#9654; 播放';
+  b.title = live.playing ? '停止：项目逻辑回到空闲，编辑器的选择/移动恢复' : '播放：运行项目的游戏逻辑 (项目接管鼠标与键盘)，编辑器的选择/移动暂停';
+}
+async function endPlay(reason) {
+  if (!live.playing) return;
+  live.playing = false;
+  await liveExec('setRunning', false);
+  renderPlayButton();
+  overlayLastShape = '';
+  setPreviewStatus('编辑模式', 'on');
+  log(`已停止播放，回到编辑模式 (${reason})`, 'ok');
+}
+
+// Scene toggle (open/close the project's view inside the editor). Shown as
+// "打开场景" while closed and "关闭场景" while open; it is never a play control.
+function renderSceneButton() {
+  const b = document.getElementById('btn-preview-browser');
+  const open = !!(live.activeScene || live.mounted);
+  b.classList.toggle('open', open);
+  b.textContent = open ? '关闭场景' : '打开场景';
+}
+
 async function stopPreview({ silent = false } = {}) {
+  live.playing = false;
+  renderPlayButton();
+  document.getElementById('btn-play').classList.add('hidden');
   await lw().previewClose();
   live.activeScene = null; live.mounted = false; live.devUrl = null; live.handle = null; liveCam = null;
   // Remove the mirror entities: they are views of the project's objects and
@@ -2132,9 +2235,8 @@ async function stopPreview({ silent = false } = {}) {
   select(null);
   rebuildViews(); renderTree();
   renderProjectHome();
-  if (!silent) log('已停止预览', '');
-  document.getElementById('btn-preview-browser').classList.remove('running');
-  document.getElementById('btn-preview-browser').innerHTML = '&#9654; 运行';
+  if (!silent) log('已关闭场景', '');
+  renderSceneButton();
 }
 
 // Keep the main-process BrowserView aligned with #preview-browser-host. The
@@ -2155,9 +2257,7 @@ async function layoutPreview() {
   const host = document.getElementById('preview-browser-host');
   const r = host.getBoundingClientRect();
   const onScreen = state.view === 'viewport' && r.width > 0 && r.height > 0 && !domOverlayOpen();
-  const runningBtn = document.getElementById('btn-preview-browser');
-  runningBtn.classList.toggle('running', !!running);
-  runningBtn.innerHTML = running ? '&#9632; 停止' : '&#9654; 运行';
+  renderSceneButton();
   // getBoundingClientRect is in CSS px relative to the window's client area,
   // which is exactly what BrowserView.setBounds expects.
   const visible = await lw().previewBounds(onScreen ? { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) } : null);
@@ -2338,12 +2438,33 @@ function awaitableWorkspace(dir) {
 // Every human-side change is pushed to the hub so MCP clients stay current.
 doc.subscribe((evt) => {
   if (applyingRemote) return;
+  // A project-declared field edited by a human (or an AI suggestion they
+  // accepted) is written straight back to the running project. The project
+  // owns what the field means; we only carry the value.
+  if (evt.type === 'setField' && evt.source !== 'ai') writeLiveField(evt);
+  if (evt.type === 'acceptSuggestion') writeLiveField(evt);
   // Torn-out panels mirror whatever the docked DOM shows after this change;
   // defer one tick so the re-render that follows the event has happened.
   if (winState.torn.length) setTimeout(broadcastAllPanels, 0);
   if (evt.source === 'ai') return;
   snapshotAndBroadcast('human');
 });
+
+async function writeLiveField(evt) {
+  const e = doc.entities.get(evt.entityId);
+  if (!e?.live) return;
+  const comp = e.components.get(evt.componentId);
+  if (!comp || comp.type !== 'LiveFields') return;
+  const value = comp.fields[evt.path];
+  const back = await liveExec('writeField', e.live.object, evt.path, value);
+  if (back === null) { log(`项目拒绝写入字段 ${e.name}.${evt.path}`, 'err'); return; }
+  // The project may normalise the value; keep our copy identical to its.
+  if (back !== value) {
+    applyingRemote = true;
+    doc.setField(e.id, comp.id, evt.path, back, { source: 'live' });
+    applyingRemote = false;
+  }
+}
 
 function setAiStatus(on) {
   const el = document.getElementById('ai-status');
@@ -2569,6 +2690,8 @@ loop();
 log('LoomWeave 已启动', 'ok');
 initWorkspace();
 initProjectHome();
+renderSceneButton();
+renderPlayButton();
 bridge.connect();
 // Debug handle for CDP-driven probes (.tmp/*.cjs): module scope is invisible
 // to Runtime.evaluate, so expose the few entry points the probes need.
@@ -2620,8 +2743,9 @@ if (new URLSearchParams(location.search).has('selftest')) {
       r.checks.aiAcceptWorks = doc.pendingIds().length === 0;
 
       // Functional: AI field suggestion never overwrites a human value, is
-      // rejectable, and renders an inline accept/reject bar.
-      const h = doc.entities.get(doc.root.world.find((x) => doc.entities.get(x)?.name === 'Hero'));
+      // rejectable, and renders an inline accept/reject bar. Any entity with
+      // a MeshRenderer works (three-starter: Hero; fps-starter: a wall).
+      const h = [...doc.entities.values()].find((e) => !e.pending && !e.live && [...e.components.values()].some((c) => c.type === 'MeshRenderer' && c.fields.color));
       const hc = [...h.components.values()].find((c) => c.type === 'MeshRenderer');
       const humanColor = hc.fields.color;
       doc.setField(h.id, hc.id, 'color', '#ff0000', { source: 'ai', pending: true });
@@ -2703,12 +2827,16 @@ if (new URLSearchParams(location.search).has('selftest')) {
       const t0 = performance.now();
       while (!live.mounted && performance.now() - t0 < 15000) await sleep(100);
       const t1 = performance.now();
-      // syncLiveIntoDoc mirrors objects one IPC round-trip at a time; wait for
-      // the whole example set, not just the first one.
-      while (!(doc.entities.has('ent_live_hero') && doc.entities.has('ent_live_floor') && doc.entities.has('ent_live_ring')) && performance.now() - t1 < 8000) await sleep(100);
+      // The bundled examples register different object ids; wait for the
+      // one this project is known to expose.
+      const isFps = list[0]?.entry?.includes('main.js') && live.config?.name === 'fps-starter';
+      const waitId = isFps ? 'ent_live_ent_floor' : 'ent_live_hero';
+      while (!doc.entities.has(waitId) && performance.now() - t1 < 8000) await sleep(100);
+      if (isFps) {
+        while (![...doc.entities.values()].some((e) => e.liveSchema?.speed) && performance.now() - t1 < 8000) await sleep(100);
+      }
       r.checks.previewEventLog = previewEvents.join(',');
       r.checks.projectMounted = live.mounted === true && live.handle?.hasScene === true && live.handle?.hasObjects === true;
-      r.checks.liveObjectsMirrored = doc.entities.has('ent_live_hero') && doc.entities.has('ent_live_floor') && doc.entities.has('ent_live_ring');
       r.checks.liveError = live.error || '';
       r.checks.liveOverlayReady = overlayVisible() && !!liveCam && overlayCanvas.style.display !== 'none' && octx !== null;
       // The overlay must not take pointer events: a BrowserView sits above the
@@ -2721,6 +2849,43 @@ if (new URLSearchParams(location.search).has('selftest')) {
       await liveExec('testPointer', 10, 10, 0);
       await sleep(200);
       r.checks.liveInputRelayed = previewEvents.filter((t) => t === 'input').length > inputBefore;
+      if (isFps) {
+        // FPS project: edit mode by default (no game HUD, nothing moves), the
+        // play button appears because the project exposes setRunning, live
+        // fields (player.speed / enemy hp) read and write through, and a round
+        // can be armed and ended again.
+        r.checks.fpsPlayButtonShown = !document.getElementById('btn-play').classList.contains('hidden') && live.caps?.play === true && live.playing === false;
+        // Scene open/close is a separate control from play: the toolbar
+        // reads "关闭场景" while the project view is open, and the play
+        // button reads "播放" (not running).
+        r.checks.sceneButtonSeparateFromPlay = document.getElementById('btn-preview-browser').textContent === '关闭场景' && /播放/.test(document.getElementById('btn-play').textContent) && document.getElementById('btn-preview-browser') !== document.getElementById('btn-play');
+        r.checks.fpsIdleOnMount = (await liveExec('isPlaying')) === false;
+        const hudVisible = await lw().previewExec(0, 'evalHudVisible', []).catch(() => null);
+        r.checks.fpsHudHiddenInEdit = hudVisible?.ok ? hudVisible.value === false : 'n/a';
+        r.checks.fpsLiveFieldsMirrored = [...doc.entities.values()].some((e) => e.liveSchema?.speed) && [...doc.entities.values()].some((e) => e.liveSchema?.hp);
+        const playerE = [...doc.entities.values()].find((e) => e.liveSchema?.mouseSensitivity);
+        const descBefore = await liveExec('describe', playerE.live.object);
+        const speedBefore = descBefore?.find((f) => f.key === 'speed')?.value;
+        const written = await liveExec('writeField', playerE.live.object, 'speed', 7.5);
+        const descAfter = await liveExec('describe', playerE.live.object);
+        const speedAfter = descAfter?.find((f) => f.key === 'speed')?.value;
+        r.checks.fpsFieldWriteThrough = speedBefore === 6 && written === 7.5 && speedAfter === 7.5;
+        await liveExec('writeField', playerE.live.object, 'speed', speedBefore);
+        const enemyId = [...doc.entities.keys()].find((k) => k.startsWith('ent_live_ent_enemy_'));
+        const e0 = await liveExec('read', doc.entities.get(enemyId).live.object);
+        await sleep(600);
+        const e1 = await liveExec('read', doc.entities.get(enemyId).live.object);
+        r.checks.fpsEnemiesStillInEdit = JSON.stringify(e0.position) === JSON.stringify(e1.position);
+        const armed = await liveExec('setRunning', true);
+        r.checks.fpsArmRound = armed === 'armed' && (await liveExec('isPlaying')) === false;
+        const idle = await liveExec('setRunning', false);
+        r.checks.fpsBackToIdle = idle === 'idle' && (await liveExec('isPlaying')) === false;
+        r.checks.fpsEnemiesResetOnIdle = JSON.stringify((await liveExec('read', doc.entities.get(enemyId).live.object)).position) === JSON.stringify(e0.position);
+      } else {
+      // A project without setRunning (three-starter) gets no play control:
+      // play is strictly a logic-run toggle, never a scene toggle.
+      r.checks.playHiddenWithoutSetRunning = document.getElementById('btn-play').classList.contains('hidden') === true && live.caps?.play === false;
+      r.checks.liveObjectsMirrored = doc.entities.has('ent_live_hero') && doc.entities.has('ent_live_floor') && doc.entities.has('ent_live_ring');
       const heroE = doc.entities.get('ent_live_hero');
       r.checks.liveTransformRead = !!heroE && heroE.transform.position[0] === 0 && heroE.transform.position[1] === 1;
       if (!heroE) throw new Error('live mirror incomplete: ' + (live.error || 'no error, entities=' + [...doc.entities.keys()].join(',')));
@@ -2742,13 +2907,14 @@ if (new URLSearchParams(location.search).has('selftest')) {
       const camWrote = await liveExec('setCamera', [8, 6, 8], [0, 1, 0]);
       const camBack = await liveExec('camera');
       r.checks.liveCameraWrites = camWrote === true && Array.isArray(camBack?.position) && Math.abs(camBack.position[0] - 8) < 1e-6;
+      }
       await stopPreview();
       r.checks.previewStops = live.mounted === false && document.getElementById('preview-host').classList.contains('hidden');
 
       // Functional: scene document persists into the working directory.
       const sd = await lw().saveDoc('scene.loomweave.json', doc.serialize());
       const ld = await lw().loadDoc('scene.loomweave.json');
-      r.checks.sceneDocPersists = !!(sd?.ok && ld?.ok && Array.isArray(ld.value?.entities) && ld.value.entities.some((e) => e.name === 'Hero'));
+      r.checks.sceneDocPersists = !!(sd?.ok && ld?.ok && Array.isArray(ld.value?.entities) && ld.value.entities.length > 0);
 
       // Visual: black theme - no blue cast in surfaces.
       const bg = getComputedStyle(document.body).backgroundColor;

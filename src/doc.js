@@ -22,6 +22,10 @@ const COMPONENT_DEFAULTS = {
   Rigidbody: { mass: 1, drag: 0, gravity: 1, isKinematic: false },
   Collider: { shape: 'box', size: [1, 1, 1], isTrigger: false },
   Script: { script: null, vars: {} },
+  // Mirror of a live project object's self-declared fields (fields()/getField()/
+  // setField() on the mount handle). Not in the catalogue: the project owns
+  // the schema, the editor only renders and writes it back.
+  LiveFields: {},
   Image: { sprite: null, color: '#ffffff', raycastTarget: true },
   Button: { interactable: true, transition: 'colorTint', onClick: null },
   Text: { text: 'Text', fontSize: 14, color: '#e6e6e6', alignment: 'left', font: null },

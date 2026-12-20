@@ -508,7 +508,9 @@ function openDefaultWorkspace() {
     const tmp = path.join(os.tmpdir(), 'loomweave-selftest-' + process.pid);
     fs.rmSync(tmp, { recursive: true, force: true });
     // Always from the bundled example: the user's seeded copy may be stale.
-    fs.cpSync(bundled, tmp, { recursive: true });
+    // LOOMWEAVE_SELFTEST_EXAMPLE picks another bundled project (e.g. fps-starter).
+    const example = process.env.LOOMWEAVE_SELFTEST_EXAMPLE || 'three-starter';
+    fs.cpSync(path.join(__dirname, '..', 'examples', example), tmp, { recursive: true });
     defaultWs = tmp;
   }
   if (fs.existsSync(defaultWs) && fs.statSync(defaultWs).isDirectory()) {

@@ -1,0 +1,920 @@
+{
+  "root": {
+    "world": [
+      "ent_floor",
+      "ent_wall_north",
+      "ent_wall_south",
+      "ent_wall_west",
+      "ent_wall_east",
+      "ent_pillar_a",
+      "ent_pillar_b",
+      "ent_pillar_c",
+      "ent_pillar_d",
+      "ent_cover_north",
+      "ent_cover_south",
+      "ent_cover_west",
+      "ent_cover_east",
+      "ent_block_a",
+      "ent_block_b",
+      "ent_spawn_1",
+      "ent_spawn_2",
+      "ent_spawn_3",
+      "ent_spawn_4",
+      "ent_spawn_5",
+      "ent_spawn_6",
+      "ent_spawn_7",
+      "ent_spawn_8"
+    ],
+    "ui": []
+  },
+  "entities": [
+    {
+      "id": "ent_floor",
+      "name": "Floor",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          0,
+          -0.2,
+          0
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          46,
+          0.4,
+          46
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_floor_mesh",
+          "type": "MeshRenderer",
+          "pending": false,
+          "fields": {
+            "mesh": "box",
+            "color": "#1d1d1d",
+            "castShadow": false,
+            "receiveShadow": true,
+            "solid": true,
+            "tag": "floor"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_wall_north",
+      "name": "Wall North",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          0,
+          2.5,
+          -23
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          46,
+          5,
+          1
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_wall_north_mesh",
+          "type": "MeshRenderer",
+          "pending": false,
+          "fields": {
+            "mesh": "box",
+            "color": "#2b2b2b",
+            "castShadow": true,
+            "receiveShadow": true,
+            "solid": true,
+            "tag": "wall"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_wall_south",
+      "name": "Wall South",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          0,
+          2.5,
+          23
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          46,
+          5,
+          1
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_wall_south_mesh",
+          "type": "MeshRenderer",
+          "pending": false,
+          "fields": {
+            "mesh": "box",
+            "color": "#2b2b2b",
+            "castShadow": true,
+            "receiveShadow": true,
+            "solid": true,
+            "tag": "wall"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_wall_west",
+      "name": "Wall West",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          -23,
+          2.5,
+          0
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          5,
+          46
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_wall_west_mesh",
+          "type": "MeshRenderer",
+          "pending": false,
+          "fields": {
+            "mesh": "box",
+            "color": "#2b2b2b",
+            "castShadow": true,
+            "receiveShadow": true,
+            "solid": true,
+            "tag": "wall"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_wall_east",
+      "name": "Wall East",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          23,
+          2.5,
+          0
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          5,
+          46
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_wall_east_mesh",
+          "type": "MeshRenderer",
+          "pending": false,
+          "fields": {
+            "mesh": "box",
+            "color": "#2b2b2b",
+            "castShadow": true,
+            "receiveShadow": true,
+            "solid": true,
+            "tag": "wall"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_pillar_a",
+      "name": "Pillar A",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          -9,
+          2.5,
+          -9
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          2.4,
+          5,
+          2.4
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_pillar_a_mesh",
+          "type": "MeshRenderer",
+          "pending": false,
+          "fields": {
+            "mesh": "box",
+            "color": "#3a3a3a",
+            "castShadow": true,
+            "receiveShadow": true,
+            "solid": true,
+            "tag": "pillar"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_pillar_b",
+      "name": "Pillar B",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          9,
+          2.5,
+          -9
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          2.4,
+          5,
+          2.4
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_pillar_b_mesh",
+          "type": "MeshRenderer",
+          "pending": false,
+          "fields": {
+            "mesh": "box",
+            "color": "#3a3a3a",
+            "castShadow": true,
+            "receiveShadow": true,
+            "solid": true,
+            "tag": "pillar"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_pillar_c",
+      "name": "Pillar C",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          -9,
+          2.5,
+          9
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          2.4,
+          5,
+          2.4
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_pillar_c_mesh",
+          "type": "MeshRenderer",
+          "pending": false,
+          "fields": {
+            "mesh": "box",
+            "color": "#3a3a3a",
+            "castShadow": true,
+            "receiveShadow": true,
+            "solid": true,
+            "tag": "pillar"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_pillar_d",
+      "name": "Pillar D",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          9,
+          2.5,
+          9
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          2.4,
+          5,
+          2.4
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_pillar_d_mesh",
+          "type": "MeshRenderer",
+          "pending": false,
+          "fields": {
+            "mesh": "box",
+            "color": "#3a3a3a",
+            "castShadow": true,
+            "receiveShadow": true,
+            "solid": true,
+            "tag": "pillar"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_cover_north",
+      "name": "Cover North",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          0,
+          0.6,
+          -6
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          6,
+          1.2,
+          1
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_cover_north_mesh",
+          "type": "MeshRenderer",
+          "pending": false,
+          "fields": {
+            "mesh": "box",
+            "color": "#4a4034",
+            "castShadow": true,
+            "receiveShadow": true,
+            "solid": true,
+            "tag": "cover"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_cover_south",
+      "name": "Cover South",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          0,
+          0.6,
+          6
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          6,
+          1.2,
+          1
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_cover_south_mesh",
+          "type": "MeshRenderer",
+          "pending": false,
+          "fields": {
+            "mesh": "box",
+            "color": "#4a4034",
+            "castShadow": true,
+            "receiveShadow": true,
+            "solid": true,
+            "tag": "cover"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_cover_west",
+      "name": "Cover West",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          -14,
+          0.6,
+          0
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1.2,
+          6
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_cover_west_mesh",
+          "type": "MeshRenderer",
+          "pending": false,
+          "fields": {
+            "mesh": "box",
+            "color": "#4a4034",
+            "castShadow": true,
+            "receiveShadow": true,
+            "solid": true,
+            "tag": "cover"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_cover_east",
+      "name": "Cover East",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          14,
+          0.6,
+          0
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1.2,
+          6
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_cover_east_mesh",
+          "type": "MeshRenderer",
+          "pending": false,
+          "fields": {
+            "mesh": "box",
+            "color": "#4a4034",
+            "castShadow": true,
+            "receiveShadow": true,
+            "solid": true,
+            "tag": "cover"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_block_a",
+      "name": "Block A",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          4,
+          1.1,
+          -15
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          3,
+          2.2,
+          3
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_block_a_mesh",
+          "type": "MeshRenderer",
+          "pending": false,
+          "fields": {
+            "mesh": "box",
+            "color": "#333333",
+            "castShadow": true,
+            "receiveShadow": true,
+            "solid": true,
+            "tag": "block"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_block_b",
+      "name": "Block B",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          -4,
+          1.1,
+          15
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          3,
+          2.2,
+          3
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_block_b_mesh",
+          "type": "MeshRenderer",
+          "pending": false,
+          "fields": {
+            "mesh": "box",
+            "color": "#333333",
+            "castShadow": true,
+            "receiveShadow": true,
+            "solid": true,
+            "tag": "block"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_spawn_1",
+      "name": "Spawner 1",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          -15,
+          0.9,
+          -15
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_spawn_1_script",
+          "type": "Script",
+          "pending": false,
+          "fields": {
+            "script": "scripts/spawner.js",
+            "vars": "{\"hp\":75,\"speed\":3.2,\"damage\":12}"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_spawn_2",
+      "name": "Spawner 2",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          15,
+          0.9,
+          -15
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_spawn_2_script",
+          "type": "Script",
+          "pending": false,
+          "fields": {
+            "script": "scripts/spawner.js",
+            "vars": "{\"hp\":75,\"speed\":3.2,\"damage\":12}"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_spawn_3",
+      "name": "Spawner 3",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          -15,
+          0.9,
+          15
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_spawn_3_script",
+          "type": "Script",
+          "pending": false,
+          "fields": {
+            "script": "scripts/spawner.js",
+            "vars": "{\"hp\":75,\"speed\":3.2,\"damage\":12}"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_spawn_4",
+      "name": "Spawner 4",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          15,
+          0.9,
+          15
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_spawn_4_script",
+          "type": "Script",
+          "pending": false,
+          "fields": {
+            "script": "scripts/spawner.js",
+            "vars": "{\"hp\":75,\"speed\":3.2,\"damage\":12}"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_spawn_5",
+      "name": "Spawner 5",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          0,
+          0.9,
+          -17
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_spawn_5_script",
+          "type": "Script",
+          "pending": false,
+          "fields": {
+            "script": "scripts/spawner.js",
+            "vars": "{\"hp\":75,\"speed\":3.2,\"damage\":12}"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_spawn_6",
+      "name": "Spawner 6",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          0,
+          0.9,
+          17
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_spawn_6_script",
+          "type": "Script",
+          "pending": false,
+          "fields": {
+            "script": "scripts/spawner.js",
+            "vars": "{\"hp\":75,\"speed\":3.2,\"damage\":12}"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_spawn_7",
+      "name": "Spawner 7",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          -17,
+          0.9,
+          0
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_spawn_7_script",
+          "type": "Script",
+          "pending": false,
+          "fields": {
+            "script": "scripts/spawner.js",
+            "vars": "{\"hp\":75,\"speed\":3.2,\"damage\":12}"
+          }
+        }
+      ]
+    },
+    {
+      "id": "ent_spawn_8",
+      "name": "Spawner 8",
+      "layer": "world",
+      "parent": null,
+      "pending": false,
+      "children": [],
+      "transform": {
+        "position": [
+          17,
+          0.9,
+          0
+        ],
+        "rotation": [
+          0,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ]
+      },
+      "components": [
+        {
+          "id": "cmp_spawn_8_script",
+          "type": "Script",
+          "pending": false,
+          "fields": {
+            "script": "scripts/spawner.js",
+            "vars": "{\"hp\":75,\"speed\":3.2,\"damage\":12}"
+          }
+        }
+      ]
+    }
+  ]
+}

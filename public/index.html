@@ -56,7 +56,8 @@
           <button class="view-tab" data-view="code" title="代码编辑器 (F2)"><span class="tab-ico">&lt;/&gt;</span>代码 <span id="tab-code-name" class="tab-sub"></span></button>
         </div>
         <span class="tabbar-tools">
-          <button id="btn-preview-browser" class="run" title="在编辑器内嵌浏览器运行项目 (F5)">&#9654; 运行</button>
+          <button id="btn-preview-browser" class="scene" title="在编辑器内打开/关闭项目场景 (F5)">打开场景</button>
+          <button id="btn-play" class="run hidden" title="播放：运行项目的游戏逻辑 (项目接管鼠标与键盘)；停止：回到编辑">&#9654; 播放</button>
           <button id="btn-preview-external" title="在系统浏览器打开">&#8689; 外部浏览器</button>
         </span>
       </div>
@@ -109,7 +110,7 @@
               <div id="preview-bar" class="preview-bar">
                 <span id="preview-status" class="muted">未运行</span>
                 <button id="btn-preview-reload" title="重新加载项目">重载</button>
-                <button id="btn-preview-detach" title="停止运行，回到编辑">停止</button>
+                <button id="btn-preview-detach" title="关闭场景，回到编辑">关闭</button>
               </div>
             </div>
             <div id="project-home" class="project-home hidden">
