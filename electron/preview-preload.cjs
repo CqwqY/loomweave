@@ -68,12 +68,43 @@ contextBridge.executeInMainWorld({
         if (typeof h.pick === 'function') return h.pick(x, y) || null;
         return null;
       },
+      // Bounding volume for the selection frame. Returns the object's local
+      // bounding box corners transformed by its world matrix, so the frame
+      // hugs a rotated object (an oriented box) instead of the looser
+      // world-space AABB. `corners` is 8 points; `min`/`max` is the world AABB
+      // for callers that only need extent.
       bounds: (id) => {
         const h = window.__lw;
         const o = h?.objects?.[id];
         if (!o) return null;
         if (o.isObject3D && h.THREE) {
-          try { const b = new h.THREE.Box3().setFromObject(o); return { min: b.min.toArray(), max: b.max.toArray() }; } catch { return null; }
+          try {
+            o.updateWorldMatrix(true, true);
+            // Geometry-space bounding box == the object's local frame, so its
+            // 8 corners pushed through matrixWorld form an oriented box that
+            // hugs the object even when rotated. For groups, union the local
+            // boxes of every mesh descendant (each expressed in `o`'s frame).
+            const local = new h.THREE.Box3();
+            const inv = new h.THREE.Matrix4().copy(o.matrixWorld).invert();
+            o.traverse((n) => {
+              if (!n.geometry) return;
+              if (!n.geometry.boundingBox) n.geometry.computeBoundingBox();
+              const b = n.geometry.boundingBox.clone();
+              // n's geometry -> world -> o's frame
+              b.applyMatrix4(n.matrixWorld);
+              b.applyMatrix4(inv);
+              local.union(b);
+            });
+            if (local.isEmpty()) return null;
+            const corners = [];
+            for (let i = 0; i < 8; i++) {
+              const v = new h.THREE.Vector3((i & 1) ? local.max.x : local.min.x, (i & 2) ? local.max.y : local.min.y, (i & 4) ? local.max.z : local.min.z);
+              v.applyMatrix4(o.matrixWorld);
+              corners.push([v.x, v.y, v.z]);
+            }
+            const world = new h.THREE.Box3().setFromPoints(corners.map((c) => new h.THREE.Vector3(c[0], c[1], c[2])));
+            return { min: world.min.toArray(), max: world.max.toArray(), corners };
+          } catch { return null; }
         }
         if (typeof o.bounds === 'function') { try { const b = o.bounds(); return { min: [b.x, b.y, 0], max: [b.x + b.w, b.y + b.h, 0] }; } catch { return null; } }
         return null;

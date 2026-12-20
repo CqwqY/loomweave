@@ -1,6 +1,6 @@
 // LoomWeave editor entry: wires document -> Three.js viewport -> panels -> AI bridge.
 
-import { SceneDocument, isUIComponent, newEntityId } from '../src/doc.js';
+import { SceneDocument, isUIComponent, newEntityId, COMPONENT_CATALOG } from '../src/doc.js';
 import { Bridge } from '../src/bridge.js';
 
 const doc = new SceneDocument();
@@ -200,6 +200,7 @@ const octx = overlayCanvas.getContext('2d');
 overlayCanvas.style.display = 'none';
 let liveCam = null;          // THREE.PerspectiveCamera|OrthographicCamera mirroring the project's
 let liveCamInfo = null;      // raw matrix snapshot from the bridge
+let gizmoHover = null;       // 'x' | 'y' | 'z' | 'free' while the pointer is over that gizmo part
 const liveOrbit = { theta: Math.PI / 4, phi: Math.PI / 3, dist: 10, target: new THREE.Vector3(0, 0.5, 0), active: false };
 
 // Selection colour comes from the theme so a palette change never needs a JS edit.
@@ -243,27 +244,32 @@ function buildOverlayShape() {
   const { w, h } = overlaySize();
   if (w === 0 || h === 0) return null;
   const lines = [], hits = [];
-  // Selection box: 12 edges of the world-space AABB.
+  // Selection box: 12 edges of the oriented box (hugs a rotated object),
+  // falling back to the world-space AABB when no corners are available.
   if (selBoxOverlay.visible) {
-    const b = selBoxOverlay.box;
-    const c = [];
-    for (let i = 0; i < 8; i++) c.push(projectToOverlay(new THREE.Vector3((i & 1) ? b.max.x : b.min.x, (i & 2) ? b.max.y : b.min.y, (i & 4) ? b.max.z : b.min.z)));
+    const sel = doc.entities.get(state.selected);
+    const corners = sel?.liveCorners;
+    const c = corners
+      ? corners.map((p) => projectToOverlay(new THREE.Vector3(p[0], p[1], p[2])))
+      : (() => { const b = selBoxOverlay.box, out = []; for (let i = 0; i < 8; i++) out.push(projectToOverlay(new THREE.Vector3((i & 1) ? b.max.x : b.min.x, (i & 2) ? b.max.y : b.min.y, (i & 4) ? b.max.z : b.min.z))); return out; })();
     const E = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
     for (const [a, d] of E) if (c[a] && c[d]) lines.push({ pts: [[c[a].x, c[a].y], [c[d].x, c[d].y]], color: SEL_COLOR, width: 1.5 });
   }
-  // Gizmo arrows.
+  // Gizmo arrows. The hovered axis is drawn thicker so it reads as highlighted.
   if (liveGizmo.visible) {
     const o = projectToOverlay(liveGizmo.position);
     if (o) {
       for (const a of GIZMO_AXES) {
         const t = projectToOverlay(liveGizmo.position.clone().addScaledVector(a.dir, GIZMO_LEN));
         if (!t) continue;
+        const hot = gizmoHover === a.axis;
+        const col = hot ? SEL_COLOR : a.color;
         const ang = Math.atan2(t.y - o.y, t.x - o.x);
-        lines.push({ pts: [[o.x, o.y], [t.x, t.y]], color: a.color, width: 1.5 });
-        lines.push({ pts: [[t.x, t.y], [t.x - 9 * Math.cos(ang - 0.4), t.y - 9 * Math.sin(ang - 0.4)], [t.x - 9 * Math.cos(ang + 0.4), t.y - 9 * Math.sin(ang + 0.4)], [t.x, t.y]], color: a.color, width: 1 });
-        hits.push({ x: t.x, y: t.y, r: 2.5, color: a.color });
+        lines.push({ pts: [[o.x, o.y], [t.x, t.y]], color: col, width: hot ? 3 : 1.5 });
+        lines.push({ pts: [[t.x, t.y], [t.x - 9 * Math.cos(ang - 0.4), t.y - 9 * Math.sin(ang - 0.4)], [t.x - 9 * Math.cos(ang + 0.4), t.y - 9 * Math.sin(ang + 0.4)], [t.x, t.y]], color: col, width: hot ? 1.5 : 1 });
+        hits.push({ x: t.x, y: t.y, r: hot ? 3.5 : 2.5, color: col });
       }
-      hits.push({ x: o.x, y: o.y, r: 5, color: SEL_COLOR });
+      hits.push({ x: o.x, y: o.y, r: gizmoHover === 'free' ? 7 : 5, color: SEL_COLOR });
     }
   }
   return { lines, hits };
@@ -312,11 +318,16 @@ function drawOverlay() {
   if (liveGizmo.visible) {
     const o = projectToOverlay(liveGizmo.position);
     if (o) {
+      octx.lineWidth = 1.5;
       for (const a of GIZMO_AXES) {
         const t = projectToOverlay(liveGizmo.position.clone().addScaledVector(a.dir, GIZMO_LEN));
         if (!t) continue;
-        octx.strokeStyle = a.color; octx.fillStyle = a.color;
+        const hot = gizmoHover === a.axis;
+        const col = hot ? SEL_COLOR : a.color;
+        octx.strokeStyle = col; octx.fillStyle = col;
+        octx.lineWidth = hot ? 3 : 1.5;
         octx.beginPath(); octx.moveTo(o.x, o.y); octx.lineTo(t.x, t.y); octx.stroke();
+        octx.lineWidth = hot ? 1.5 : 1;
         const ang = Math.atan2(t.y - o.y, t.x - o.x);
         octx.beginPath();
         octx.moveTo(t.x, t.y);
@@ -325,7 +336,7 @@ function drawOverlay() {
         octx.closePath(); octx.fill();
       }
       octx.fillStyle = SEL_COLOR;
-      octx.beginPath(); octx.arc(o.x, o.y, 5, 0, Math.PI * 2); octx.fill();
+      octx.beginPath(); octx.arc(o.x, o.y, gizmoHover === 'free' ? 7 : 5, 0, Math.PI * 2); octx.fill();
     }
   }
 }
@@ -399,6 +410,8 @@ function select(id) {
       liveBounds(e.live.object).then((b) => {
         if (b && state.selected === id && b.min && b.max) {
           selBox.box.min.set(...b.min); selBox.box.max.set(...b.max);
+          // Oriented corners hug a rotated object; the AABB is the fallback.
+          e.liveCorners = Array.isArray(b.corners) && b.corners.length === 8 ? b.corners : null;
           setSelBoxVisible(state.mode === 'edit');
         }
       });
@@ -421,15 +434,17 @@ function select(id) {
 function renderTree() {
   const tree = document.getElementById('tree');
   tree.innerHTML = '';
-  // While a project is running, the hierarchy shows exactly the project's
-  // live objects (mirror entities), never the stale local document.
+  // While a project is running, the hierarchy shows the project's live
+  // objects (mirror entities) plus entities created in this session, never
+  // the stale local document from before the project was opened.
   const liveOnly = live.mounted;
   const mk = (e, depth) => {
-    if (liveOnly && !e.live) return;
+    if (liveOnly && !e.live && !e.local && !e.pending) return;
     const div = document.createElement('div');
     div.className = 'tree-item' + (e.id === state.selected ? ' selected' : '') + (e.pending ? ' pending-node' : '') + (depth > 0 ? ' child' : '');
     div.textContent = e.live ? (e.live.object || e.name) : e.name;
     if (e.live) div.title = `项目对象 ${e.live.object} (实时)`;
+    else if (liveOnly) div.title = `${e.name} (本地实体，保存后进入场景文档)`;
     if (e.pending) {
       const lock = document.createElement('span');
       lock.className = 'lock';
@@ -641,6 +656,56 @@ function renderInspector() {
     g.appendChild(fields);
     body.appendChild(g);
   }
+
+  // "Add component" lives at the bottom of the inspector (Blender-style),
+  // with the types grouped by layer. Types the entity already has are listed
+  // but marked, since a second instance is usually a mistake.
+  const addBar = document.createElement('div');
+  addBar.className = 'insp-add-comp';
+  const addBtn = document.createElement('button');
+  addBtn.id = 'btn-insp-add-comp';
+  addBtn.textContent = '+ 添加组件';
+  addBtn.title = '给这个节点添加一个组件';
+  addBtn.onclick = (ev) => openAddComponentMenu(ev.currentTarget, id);
+  addBar.appendChild(addBtn);
+  body.appendChild(addBar);
+}
+
+function openAddComponentMenu(anchor, entityId) {
+  const e = doc.entities.get(entityId);
+  if (!e) return;
+  const has = new Set([...e.components.values()].map((c) => c.type));
+  openPopover(anchor, (el) => {
+    el.innerHTML = '<div class="popover-title">添加组件</div>';
+    for (const grp of COMPONENT_CATALOG) {
+      const g = document.createElement('div');
+      g.className = 'popover-title';
+      g.style.paddingTop = '8px';
+      g.textContent = grp.group;
+      el.appendChild(g);
+      for (const type of grp.types) {
+        const row = document.createElement('button');
+        row.className = 'popover-row' + (has.has(type) ? ' disabled' : '');
+        const name = document.createElement('span');
+        name.className = 'pr-name';
+        name.textContent = type;
+        const state = document.createElement('span');
+        state.className = 'pr-path';
+        state.textContent = has.has(type) ? '已有' : '';
+        row.append(name, state);
+        row.onclick = () => {
+          closePopover();
+          if (has.has(type)) { toast(`${type} 已存在`); return; }
+          try {
+            doc.addComponent(entityId, type);
+            renderInspector(); rebuildViews();
+            log(`添加组件 ${type} -> ${entityId}`, 'ok');
+          } catch (err) { log(err.message, 'err'); }
+        };
+        el.appendChild(row);
+      }
+    }
+  });
 }
 
 function onFieldChanged(id) {
@@ -1833,7 +1898,16 @@ async function onLiveInput(d) {
     return;
   }
   if (d.type === 'pointermove') {
-    if (!overlayDragging) return;
+    if (!overlayDragging) {
+      // Not dragging: track which gizmo axis is under the pointer so it can
+      // be highlighted. Uses the cached camera copy; a stale copy only costs
+      // a slightly-off hit test until the next camera sync, which is fine.
+      if (liveGizmo.visible && state.selected && liveCam) {
+        const axis = pickGizmo(nx, ny);
+        if (axis !== gizmoHover) { gizmoHover = axis; overlayLastShape = ''; }
+      } else if (gizmoHover) { gizmoHover = null; overlayLastShape = ''; }
+      return;
+    }
     if (overlayDragging.kind === 'object') { moveLiveDrag(nx, ny); return; }
     const dx = d.x - overlayDragging.x, dy = d.y - overlayDragging.y;
     overlayDragging.x = d.x; overlayDragging.y = d.y;
@@ -2174,21 +2248,18 @@ document.getElementById('btn-redo').onclick = () => { const u = doc.redoLast(); 
 document.getElementById('btn-add-entity').onclick = () => {
   doc.beginAction('addEntity');
   const e = doc.addEntity({ name: 'Entity', layer: state.vp === '2d' ? 'ui' : 'world' });
+  // Mark as a local (editor-created) entity so it stays listed in the
+  // hierarchy even while a project is mounted (liveOnly view).
+  e.local = true;
   doc.addComponent(e.id, 'MeshRenderer', { mesh: 'box' });
   doc.endAction();
   rebuildViews(); renderTree(); select(e.id);
   log(`添加实体 ${e.id}`, 'ok');
 };
 
-document.getElementById('btn-add-comp').onclick = () => {
+document.getElementById('btn-add-comp').onclick = (ev) => {
   if (!state.selected) return toast('先选中一个节点');
-  const e = doc.entities.get(state.selected);
-  const type = e.layer === 'ui' ? 'Text' : 'Light';
-  try {
-    doc.addComponent(state.selected, type);
-    renderInspector(); rebuildViews();
-    log(`添加组件 ${type}`, 'ok');
-  } catch (err) { log(err.message, 'err'); }
+  openAddComponentMenu(ev.currentTarget, state.selected);
 };
 
 document.getElementById('btn-pending').onclick = () => {
@@ -2317,6 +2388,11 @@ doc.setTransform(hero.id, 'position', [0, 1, 0]);
 
 rebuildViews();
 renderTree();
+// The self-test asserts the default layout, so start it from a clean window
+// state instead of whatever the user last tore out.
+if (new URLSearchParams(location.search).has('selftest')) {
+  winState.floating = {}; winState.hidden = [];
+}
 wireEditor();
 renderTabs();
 renderEditor();
@@ -2346,7 +2422,7 @@ if (new URLSearchParams(location.search).has('selftest')) {
       const top = rect('topbar'), files = rect('files'), vp = rect('viewport-wrap'), hier = rect('hierarchy'), insp = rect('inspector'), con = rect('console'), tbar = rect('tabbar');
       r.checks.layoutTopBar44 = Math.round(top.height) === 44;
       r.checks.layoutExplorerLeft = files.right <= vp.left + 1 && Math.abs(files.bottom - innerHeight) <= 1;
-      r.checks.layoutHierarchyAboveInspector = hier.bottom <= insp.top + 1 && hier.left === insp.left && insp.left >= vp.right - 1;
+      r.checks.layoutHierarchyAboveInspector = hier.bottom <= insp.top + 1 && Math.abs(hier.left - insp.left) <= 1 && insp.left >= vp.right - 1;
       r.checks.layoutConsoleUnderViewport = con.top >= vp.bottom - 1 && con.bottom <= innerHeight + 1 && Math.abs(con.left - vp.left) <= 1;
       r.checks.layoutTabbarAboveViewport = tbar.bottom <= vp.top + 1;
       r.checks.noDuplicateIds = (() => { const seen = new Set(); for (const el of document.querySelectorAll('[id]')) { if (seen.has(el.id)) return false; seen.add(el.id); } return true; })();

@@ -34,6 +34,13 @@ const COMPONENT_DEFAULTS = {
 export function isUIComponent(type) {
   return ['Image', 'Button', 'Text', 'InputField', 'Slider', 'Toggle', 'ScrollView', 'Canvas', 'Panel'].includes(type);
 }
+// Component catalogue for the "add component" menu: every known type with
+// its layer grouping. `custom` types (not in COMPONENT_DEFAULTS) are still
+// allowed by addComponent; they simply start with no fields.
+export const COMPONENT_CATALOG = [
+  { group: '3D', types: ['MeshRenderer', 'Light', 'Camera', 'Rigidbody', 'Collider', 'Script'] },
+  { group: 'UI', types: ['Image', 'Button', 'Text', 'InputField', 'Slider', 'Toggle', 'ScrollView'] },
+];
 
 export class SceneDocument {
   constructor() {

@@ -289,6 +289,14 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .pr-remove { color: var(--dim); padding: 0 4px; font-size: 11px; }
 .pr-remove:hover { color: var(--err); }
 .popover-empty { padding: 10px 12px; color: var(--muted); }
+.popover-row.disabled { color: var(--dim); cursor: default; }
+.popover-row.disabled:hover { background: none; }
+.insp-add-comp { padding: 10px 10px 14px; }
+.insp-add-comp button {
+  width: 100%; padding: 6px 10px; border: 1px dashed var(--border2); border-radius: 4px;
+  background: transparent; color: var(--muted); font: inherit; cursor: pointer; text-align: left;
+}
+.insp-add-comp button:hover { color: var(--fg); border-color: var(--fg); border-style: solid; }
 
 /* ---- window system: docked panels are normal grid children; a torn-out
    panel becomes a fixed-position window with a resize grip and a pin button */
