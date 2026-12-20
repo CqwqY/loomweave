@@ -55,6 +55,7 @@
         <div class="view-tabs">
           <button class="view-tab active" data-view="viewport" title="3D 视口 (F1)"><span class="tab-ico">[ ]</span>视口</button>
           <button class="view-tab" data-view="code" title="代码编辑器 (F2)"><span class="tab-ico">&lt;/&gt;</span>代码 <span id="tab-code-name" class="tab-sub"></span></button>
+          <button class="view-tab" data-view="graph" title="逻辑节点图 (F3)"><span class="tab-ico">&#9642;&#8212;&#9642;</span>逻辑</button>
         </div>
         <span class="tabbar-tools">
           <button id="btn-preview-browser" class="scene" title="在编辑器内打开/关闭项目场景 (F5)">打开场景</button>
@@ -184,6 +185,26 @@
             </div>
             <div id="editor-status" class="editor-status"><span id="ed-lang">-</span><span id="ed-cursor">行 1, 列 1</span><span id="ed-saved"></span></div>
           </section>
+        </section>
+        <section id="graph-panel" class="center-pane hidden">
+          <div class="graph-toolbar">
+            <span class="graph-title">逻辑图</span>
+            <button id="graph-add" class="graph-btn" title="添加节点 (在画布空白处双击亦可)">+ 添加节点</button>
+            <button id="graph-del" class="graph-btn" title="删除选中的节点或连线 (Delete)">删除</button>
+            <button id="graph-fit" class="graph-btn" title="缩放至适合窗口">适合窗口</button>
+            <span id="graph-stat" class="graph-stat"></span>
+          </div>
+          <div id="graph-canvas" class="graph-canvas" tabindex="0">
+            <svg id="graph-svg" xmlns="http://www.w3.org/2000/svg">
+              <defs>
+                <marker id="graph-arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#d0d0d0"/></marker>
+              </defs>
+              <g id="graph-edges"></g>
+              <g id="graph-wire"></g>
+            </svg>
+            <div id="graph-nodes" class="graph-nodes"></div>
+          </div>
+          <div id="graph-menu" class="graph-menu hidden"></div>
         </section>
         <footer id="console" class="panel">
           <div class="panel-header">

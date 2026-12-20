@@ -1,9 +1,14 @@
 // LoomWeave editor entry: wires document -> Three.js viewport -> panels -> AI bridge.
 
 import { SceneDocument, isUIComponent, newEntityId, COMPONENT_CATALOG } from '../src/doc.js';
+import { LogicGraph } from '../src/graph.js';
+import { GraphCanvas } from './graph-canvas.js';
 import { Bridge } from '../src/bridge.js';
 
 const doc = new SceneDocument();
+// Logic graph has its own document and undo stack: graph edits and scene edits
+// never interleave, so Ctrl+Z in the graph view only undoes graph work.
+const graph = new LogicGraph();
 
 // ---- state ------------------------------------------------------------------
 
@@ -1138,7 +1143,9 @@ function setView(v) {
   document.querySelectorAll('.view-tab').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
   document.getElementById('viewport-panel').classList.toggle('hidden', v !== 'viewport');
   document.getElementById('editor-panel').classList.toggle('hidden', v !== 'code');
+  document.getElementById('graph-panel').classList.toggle('hidden', v !== 'graph');
   if (v === 'viewport') { resize(); layoutPreview(); }
+  if (v === 'graph') { graphCanvas?.fit(); document.getElementById('graph-canvas')?.focus(); }
   // BrowserView must not cover the code editor: layoutPreview() hides it
   // whenever the viewport pane is not the visible one.
   schedulePreviewLayout();
@@ -2828,7 +2835,10 @@ document.querySelectorAll('#gizmo-seg button').forEach((b) => {
 
 document.querySelectorAll('.view-tab').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view)));
 
+// Undo/redo route to whichever document the user is looking at: the scene
+// (viewport / code) or the logic graph. The two stacks stay separate.
 async function doUndo() {
+  if (state.view === 'graph') return graph.undoLast(), true;
   const u = doc.undoLast();
   if (!u) return false;
   // External steps (file create/delete/rename) restore the disk first.
@@ -2837,6 +2847,7 @@ async function doUndo() {
   return true;
 }
 async function doRedo() {
+  if (state.view === 'graph') return graph.redoLast(), true;
   const u = doc.redoLast();
   if (!u) return false;
   if (u.done) { await u.done; await renderFiles(); }
@@ -2845,6 +2856,24 @@ async function doRedo() {
 }
 document.getElementById('btn-undo').onclick = doUndo;
 document.getElementById('btn-redo').onclick = doRedo;
+
+// ---- logic graph view --------------------------------------------------------------------
+let graphCanvas = null;
+function initGraphCanvas() {
+  if (graphCanvas) return;
+  const root = document.getElementById('graph-canvas');
+  if (!root) return;
+  graphCanvas = new GraphCanvas(root, graph, { onWarn: (m) => log('逻辑图: ' + m, 'warn') });
+  document.getElementById('graph-add').onclick = (ev) => {
+    const r = root.getBoundingClientRect();
+    graphCanvas.showMenu(r.left + r.width / 2 - 90, r.top + r.height / 2 - 60);
+  };
+  document.getElementById('graph-del').onclick = () => graphCanvas.deleteSelected();
+  document.getElementById('graph-fit').onclick = () => graphCanvas.fit();
+}
+initGraphCanvas();
+// Expose for selftest / probes.
+window.__lwGraph = { graph, canvas: () => graphCanvas };
 
 document.getElementById('btn-add-entity').onclick = () => {
   doc.beginAction('addEntity');
@@ -2908,7 +2937,11 @@ window.addEventListener('keydown', (e) => {
   if ((mod && k === 'k')) { e.preventDefault(); document.getElementById('ai-copilot-entry').click(); return; }
   if (e.key === 'F1') { e.preventDefault(); setView('viewport'); return; }
   if (e.key === 'F2') { e.preventDefault(); setView('code'); return; }
+  if (e.key === 'F3') { e.preventDefault(); setView('graph'); return; }
   if (e.key === 'F5') { e.preventDefault(); document.getElementById('btn-preview-browser').click(); return; }
+  // In the graph view Delete/Backspace act on the selected node/edge, not on
+  // the scene entity (the graph canvas also handles it when focused).
+  if (state.view === 'graph' && !inEditor && (e.key === 'Delete' || e.key === 'Backspace')) { e.preventDefault(); graphCanvas?.deleteSelected(); return; }
   if (e.key === 'F2' && !inEditor && selectedFilePath) { renameFile(selectedFilePath); return; }
   if (mod && k === 's') { if (inEditor) return; e.preventDefault(); saveActiveTab(); return; }
   // Scene undo/redo. Inside a text field the browser's own text undo applies,
