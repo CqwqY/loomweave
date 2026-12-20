@@ -22,8 +22,31 @@ contextBridge.exposeInMainWorld('loomweave', {
   createDir: (rel) => ipcRenderer.invoke('fs:mkdir', rel),
   deleteFile: (rel) => ipcRenderer.invoke('fs:delete', rel),
   renameFile: (rel, to) => ipcRenderer.invoke('fs:rename', rel, to),
+  copyFile: (rel, to) => ipcRenderer.invoke('fs:copy', rel, to),
   fileStats: (rel) => ipcRenderer.invoke('fs:stats', rel),
   onFsChanged: (fn) => { const h = (_e, evt) => fn(evt); ipcRenderer.on('fs:changed', h); return () => ipcRenderer.removeListener('fs:changed', h); },
+  // Open a URL in the user's default browser (the "external browser" button).
+  openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
+
+  // Live project preview: a BrowserView owned by the main process (separate
+  // renderer, so the project's WebGL never shares the editor's GPU channel).
+  previewOpen: (url) => ipcRenderer.invoke('preview:open', url),
+  previewClose: () => ipcRenderer.invoke('preview:close'),
+  previewBounds: (bounds) => ipcRenderer.invoke('preview:bounds', bounds),
+  previewReload: () => ipcRenderer.invoke('preview:reload'),
+  // RPC into the project page: resolves with the bridge method's return value.
+  previewExec: (id, method, args) => ipcRenderer.invoke('preview:exec', id, method, args),
+  onPreviewResult: (fn) => { const h = (_e, msg) => fn(msg); ipcRenderer.on('preview:result', h); return () => ipcRenderer.removeListener('preview:result', h); },
+  // Events posted by the project's bridge preload (mounted / ready / click / error).
+  onPreviewMessage: (fn) => { const h = (_e, type, detail) => fn(type, detail); ipcRenderer.on('preview:message', h); return () => ipcRenderer.removeListener('preview:message', h); },
+
+  // Live project preview
+  projectStatus: () => ipcRenderer.invoke('project:status'),
+  projectCreate: (opts) => ipcRenderer.invoke('project:create', opts),
+  projectOpen: () => ipcRenderer.invoke('project:open'),
+  projectConfig: (partial) => ipcRenderer.invoke('project:config', partial),
+  projectStop: () => ipcRenderer.invoke('project:stop'),
+  projectScenes: () => ipcRenderer.invoke('project:scenes'),
 
   // Scene persistence: save/load the LoomWeave document as a file in the workspace
   saveDoc: (rel, json) => ipcRenderer.invoke('doc:save', rel, json),

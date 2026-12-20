@@ -119,8 +119,23 @@ class Workspace {
   async rename(rel, to) {
     const abs = this.resolve(rel);
     const absTo = this.resolve(to);
+    if (abs === absTo) throw new Error(`source and target are the same: ${to}`);
     if (await fs.promises.stat(absTo).catch(() => null)) throw new Error(`already exists: ${to}`);
+    if (absTo.startsWith(abs + path.sep)) throw new Error(`cannot move a folder into itself: ${to}`);
     await fs.promises.rename(abs, absTo);
+    return this.rel(absTo);
+  }
+
+  // Copy a file (not directories: the explorer only offers copy on files).
+  async copy(rel, to) {
+    const abs = this.resolve(rel);
+    const absTo = this.resolve(to);
+    const st = await fs.promises.stat(abs).catch(() => null);
+    if (!st) throw new Error(`file not found: ${rel}`);
+    if (st.isDirectory()) throw new Error(`copying folders is not supported: ${rel}`);
+    if (await fs.promises.stat(absTo).catch(() => null)) throw new Error(`already exists: ${to}`);
+    await fs.promises.mkdir(path.dirname(absTo), { recursive: true });
+    await fs.promises.copyFile(abs, absTo);
     return this.rel(absTo);
   }
 

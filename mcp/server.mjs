@@ -191,6 +191,23 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: {} }
   },
   {
+    name: 'loomweave_list_scenes',
+    description: 'Discover scenes in the working directory from its import graph. Every file that constitutes a scene (new THREE.Scene / WebGLRenderer / getContext("2d") / *World|*Stage|*Level) is a scene root; the transitive closure of what it imports belongs to the same scene. Returns [{ id, name, mode: "3d"|"2d", entry, files:[...] }]. Use it on any Three.js or Canvas 2D project, including Vite + TypeScript.',
+    inputSchema: { type: 'object', properties: {} }
+  },
+  {
+    name: 'loomweave_open_scene',
+    description: 'Open a discovered scene in the editor viewport so the project\'s real code runs inside LoomWeave (TypeScript stripped on the fly, three served from the project\'s node_modules). Pass a scene id from loomweave_list_scenes, or an entry path to link a file directly. The project may call window.mountLoomWeave({ scene, camera, renderer, objects, raycast }) (2D: { canvas, objects, draw, pick }) to let the editor read and move its live objects.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sceneId: { type: 'string', description: 'Scene id from loomweave_list_scenes.' },
+        entry: { type: 'string', description: 'Or: a relative entry file path to link directly.' },
+        mode: { type: 'string', enum: ['3d', '2d'], description: 'Only needed with "entry" when the file does not exist yet (scaffolded).' }
+      }
+    }
+  },
+  {
     name: 'loomweave_open_workspace',
     description: 'Switch the editor to a different working directory (an absolute path to a real folder). The file explorer, loomweave_*_file tools and scene.loomweave.json all operate inside this directory afterwards.',
     inputSchema: { type: 'object', required: ['dir'], properties: { dir: { type: 'string', description: 'Absolute path to the project folder.' } } }
@@ -221,6 +238,7 @@ const INSTRUCTIONS = [
   'Workflow: 1) loomweave_list_files + loomweave_read_file to understand the project. 2) loomweave_get_scene for entity ids and current values.',
   '3) Scene changes via loomweave_propose_nodes / loomweave_set_field - these are proposals the human accepts in the editor; poll loomweave_list_pending.',
   '4) Code/assets via loomweave_write_file - real files in the working directory, written immediately, so read first and keep edits minimal.',
+  'Real projects: loomweave_list_scenes finds every scene in the project from its import graph; loomweave_open_scene runs that scene inside the editor so edits are visible live. Works for Three.js and Canvas 2D, with or without a bundler.',
   'Never overwrite a file you have not read. Keep generated code framework-agnostic Three.js (ES modules) unless the project clearly uses something else.'
 ].join('\n');
 
@@ -260,7 +278,8 @@ async function handle(msg) {
       switch (name) {
         case 'loomweave_get_scene': {
           const scene = doc.serialize();
-          textResult(id, { workspace: workspaceDir, ...scene });
+          const liveEntities = scene.entities.filter((e) => e.live).map((e) => ({ entityId: e.id, object: e.live.object, scene: e.live.scene }));
+          textResult(id, { workspace: workspaceDir, ...(liveEntities.length ? { liveProject: { mounted: true, objects: liveEntities } } : {}), ...scene });
           break;
         }
         case 'loomweave_list_components': textResult(id, listComponents()); break;
@@ -292,6 +311,19 @@ async function handle(msg) {
           if (r.doc) doc.load(r.doc);
           if (!r.ok) return textResult(id, { ok: false, error: r.error });
           textResult(id, { ok: true, withdrawn: r.withdrawn !== false });
+          break;
+        }
+        case 'loomweave_list_scenes': {
+          const r = await sendToEditor('listScenes', {});
+          if (!r.ok) return textResult(id, { ok: false, error: r.error || 'no working directory open' });
+          textResult(id, { dir: r.dir, files: r.files, scenes: r.scenes });
+          break;
+        }
+        case 'loomweave_open_scene': {
+          if (!args.sceneId && !args.entry) return textResult(id, { ok: false, error: 'sceneId or entry required' });
+          const r = await sendToEditor('openScene', { sceneId: args.sceneId, entry: args.entry, mode: args.mode });
+          if (!r.ok) return textResult(id, { ok: false, error: r.error });
+          textResult(id, { ok: true, scene: r.scene, origin: r.origin, note: r.mounted ? 'Project mounted; live objects are mirrored.' : 'Scene opened. If the project does not call mountLoomWeave(), add the one-line hand-off described in loomweave_open_scene.' });
           break;
         }
         case 'loomweave_open_workspace': {

@@ -1,0 +1,8 @@
+{
+  "mode": "3d",
+  "entry": "src/main.js",
+  "three": "three",
+  "devUrl": "",
+  "entryDir": "src",
+  "name": "three-starter"
+}

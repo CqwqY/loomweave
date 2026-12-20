@@ -12,7 +12,7 @@ const state = {
   vp: '3d',                // 3d | 2d
   gizmo: 'translate',      // translate | rotate | scale | rect
   selected: null,
-  openFile: null,
+  view: 'viewport',        // viewport | code (which center pane is showing)
   layerVisible: { world: true, ui: true },
   aiPermission: 'pending'  // readonly | write | pending
 };
@@ -42,7 +42,9 @@ const sun = new THREE.DirectionalLight(0xffffff, 1);
 sun.position.set(5, 10, 7);
 scene.add(sun);
 
-// Orbit-ish controls (Alt+drag orbit, middle pan, wheel zoom) per spec 2.7
+// Editor-side orbit (used when no project is linked). Blender style: middle
+// drag = orbit, Shift+middle = pan, wheel = zoom. When a project is linked the
+// same gestures are applied to the PROJECT's camera instead (see applyLiveOrbit).
 const cam = { theta: Math.PI / 4, phi: Math.PI / 3.2, dist: 11, target: new THREE.Vector3(0, 1, 0) };
 function applyCam() {
   if (state.vp === '2d') return;
@@ -60,8 +62,8 @@ let dragging = null;
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('pointerdown', (e) => {
   if (e.target !== canvas) return;
-  if (e.button === 1 || (e.button === 0 && e.altKey)) {
-    dragging = { kind: e.button === 1 ? 'pan' : 'orbit', x: e.clientX, y: e.clientY };
+  if (e.button === 1 || e.altKey) {
+    dragging = { kind: e.shiftKey ? 'pan' : 'orbit', x: e.clientX, y: e.clientY };
     canvas.setPointerCapture(e.pointerId);
   } else if (e.button === 0 && !e.altKey) {
     pick(e);
@@ -87,11 +89,16 @@ canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
   cam.dist = Math.max(2, Math.min(80, cam.dist * (1 + e.deltaY * 0.001)));
   applyCam();
+  updateZoomLabel();
 }, { passive: false });
+function updateZoomLabel() {
+  const el = document.getElementById('zoom-label');
+  if (el) el.textContent = Math.round((11 / cam.dist) * 100) + '%';
+}
 
 const raycaster = new THREE.Raycaster();
 const pointer = new THREE.Vector2();
-function pick(e) {
+async function pick(e) {
   const r = canvas.getBoundingClientRect();
   pointer.x = ((e.clientX - r.left) / r.width) * 2 - 1;
   pointer.y = -((e.clientY - r.top) / r.height) * 2 + 1;
@@ -100,6 +107,7 @@ function pick(e) {
   if (hits.length) select(hits[0].object.userData.entityId);
   else select(null);
 }
+
 
 // ---- entity -> Three.js object sync --------------------------------------------
 
@@ -166,9 +174,109 @@ function rebuildViews() {
 
 // ---- selection + gizmo ---------------------------------------------------------
 
+// Overlay drawn on top of the running project (see renderProjectHome).
+//
+// The overlay is a plain 2D canvas: a second WebGL context next to the host's
+// and the project's own renderer deadlocked the GPU process on low-end
+// machines, so the selection box and gizmo are stroked with Canvas2D and
+// projected through the project's camera matrices (liveCam below).
+const overlayCanvas = document.getElementById('edit-overlay');
+const octx = overlayCanvas.getContext('2d');
+overlayCanvas.style.display = 'none';
+let liveCam = null;          // THREE.PerspectiveCamera|OrthographicCamera mirroring the project's
+let liveCamInfo = null;      // raw matrix snapshot from the bridge
+const liveOrbit = { theta: Math.PI / 4, phi: Math.PI / 3, dist: 10, target: new THREE.Vector3(0, 0.5, 0), active: false };
+
 const selBox = new THREE.Box3Helper(new THREE.Box3(), 0xe8b04a);
 selBox.visible = false;
 scene.add(selBox);
+// Overlay twin of the selection box: shares the Box3, drawn by drawOverlay().
+const selBoxOverlay = { visible: false, box: selBox.box };
+
+// Live-project gizmo drawn on the overlay: three axis arrows (world X/Y/Z)
+// plus a centre handle for free movement. Kept as plain data (no meshes) so
+// the overlay needs no WebGL context; picking is done in screen space.
+const liveGizmo = { visible: false, position: new THREE.Vector3() };
+const GIZMO_LEN = 1.2;
+const GIZMO_AXES = [
+  { axis: 'x', dir: new THREE.Vector3(1, 0, 0), color: '#e05555' },
+  { axis: 'y', dir: new THREE.Vector3(0, 1, 0), color: '#55b05a' },
+  { axis: 'z', dir: new THREE.Vector3(0, 0, 1), color: '#5577e0' }
+];
+// Project a world point to overlay pixel coordinates; null if behind the camera.
+function projectToOverlay(v) {
+  if (!liveCam) return null;
+  const p = v.clone().project(liveCam);
+  if (p.z < -1 || p.z > 1) return null;
+  const w = overlayCanvas.clientWidth, h = overlayCanvas.clientHeight;
+  return { x: (p.x + 1) / 2 * w, y: (1 - p.y) / 2 * h };
+}
+function drawOverlay() {
+  if (overlayCanvas.style.display === 'none' || !octx) return;
+  const w = overlayCanvas.clientWidth, h = overlayCanvas.clientHeight;
+  if (w === 0 || h === 0) return;
+  const dpr = Math.min(devicePixelRatio, 2);
+  if (overlayCanvas.width !== Math.round(w * dpr) || overlayCanvas.height !== Math.round(h * dpr)) {
+    overlayCanvas.width = Math.round(w * dpr); overlayCanvas.height = Math.round(h * dpr);
+  }
+  octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  octx.clearRect(0, 0, w, h);
+  octx.lineWidth = 1.5;
+  // Selection box: 12 edges of the world-space AABB.
+  if (selBoxOverlay.visible) {
+    const b = selBoxOverlay.box;
+    const c = [];
+    for (let i = 0; i < 8; i++) c.push(projectToOverlay(new THREE.Vector3((i & 1) ? b.max.x : b.min.x, (i & 2) ? b.max.y : b.min.y, (i & 4) ? b.max.z : b.min.z)));
+    const E = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
+    octx.strokeStyle = 'rgba(232,176,74,0.95)';
+    octx.beginPath();
+    for (const [a, d] of E) { if (!c[a] || !c[d]) continue; octx.moveTo(c[a].x, c[a].y); octx.lineTo(c[d].x, c[d].y); }
+    octx.stroke();
+  }
+  // Gizmo arrows.
+  if (liveGizmo.visible) {
+    const o = projectToOverlay(liveGizmo.position);
+    if (o) {
+      for (const a of GIZMO_AXES) {
+        const tipW = liveGizmo.position.clone().addScaledVector(a.dir, GIZMO_LEN);
+        const t = projectToOverlay(tipW);
+        if (!t) continue;
+        octx.strokeStyle = a.color; octx.fillStyle = a.color;
+        octx.beginPath(); octx.moveTo(o.x, o.y); octx.lineTo(t.x, t.y); octx.stroke();
+        const ang = Math.atan2(t.y - o.y, t.x - o.x);
+        octx.beginPath();
+        octx.moveTo(t.x, t.y);
+        octx.lineTo(t.x - 9 * Math.cos(ang - 0.4), t.y - 9 * Math.sin(ang - 0.4));
+        octx.lineTo(t.x - 9 * Math.cos(ang + 0.4), t.y - 9 * Math.sin(ang + 0.4));
+        octx.closePath(); octx.fill();
+        octx.font = '11px sans-serif';
+        octx.fillText(a.axis.toUpperCase(), t.x + 6 * Math.cos(ang), t.y + 6 * Math.sin(ang) + 4);
+      }
+      octx.fillStyle = '#e8b04a';
+      octx.beginPath(); octx.arc(o.x, o.y, 5, 0, Math.PI * 2); octx.fill();
+    }
+  }
+}
+// Screen-space gizmo pick: centre handle first, then the axis lines.
+function pickGizmo(nx, ny) {
+  if (!liveGizmo.visible || !liveCam) return null;
+  const w = overlayCanvas.clientWidth, h = overlayCanvas.clientHeight;
+  const px = (nx + 1) / 2 * w, py = (1 - ny) / 2 * h;
+  const o = projectToOverlay(liveGizmo.position);
+  if (!o) return null;
+  if (Math.hypot(px - o.x, py - o.y) <= 8) return 'free';
+  let best = null, bestD = 8;
+  for (const a of GIZMO_AXES) {
+    const t = projectToOverlay(liveGizmo.position.clone().addScaledVector(a.dir, GIZMO_LEN));
+    if (!t) continue;
+    const dx = t.x - o.x, dy = t.y - o.y;
+    const len2 = dx * dx + dy * dy;
+    const u = len2 ? Math.max(0, Math.min(1, ((px - o.x) * dx + (py - o.y) * dy) / len2)) : 0;
+    const d = Math.hypot(px - (o.x + dx * u), py - (o.y + dy * u));
+    if (d < bestD) { bestD = d; best = a.axis; }
+  }
+  return best;
+}
 
 // Box3Helper has no setFromObject; the Box3 it wraps does.
 function frameSelection(obj) {
@@ -177,16 +285,60 @@ function frameSelection(obj) {
   selBox.visible = true;
 }
 
+// Bounding box for a live object read through the bridge (world-space corners
+// are not available; use the object's position +- a size derived from its
+// geometry bounding box when the project exposes one).
+async function liveBounds(oid) {
+  const b = await liveExec('bounds', oid);
+  if (b) return b;
+  const d = await liveExec('read', oid);
+  if (!d?.position) return null;
+  const p = d.position;
+  return { min: [p[0] - 0.5, p[1] - 0.5, p[2] - 0.5], max: [p[0] + 0.5, p[1] + 0.5, p[2] + 0.5] };
+}
+
+function overlayVisible() {
+  return live.mounted && !document.getElementById('preview-host').classList.contains('hidden');
+}
+
+// Place the live gizmo at the selected project object's world position.
+function placeLiveGizmo(pos) {
+  if (!pos) { liveGizmo.visible = false; return; }
+  liveGizmo.position.set(pos[0], pos[1], pos[2]);
+  liveGizmo.visible = state.mode === 'edit';
+}
+
+// Keep both selection boxes in sync (main viewport vs live overlay).
+function setSelBoxVisible(v) { selBox.visible = v; selBoxOverlay.visible = v; }
+
 function select(id) {
   state.selected = id;
   const hud = document.getElementById('hud-sel');
   if (id && doc.entities.has(id)) {
     const e = doc.entities.get(id);
     hud.textContent = `${e.name} (${e.id})`;
-    frameSelection(viewObjects.get(id));
+    if (e.live) {
+      // Live object: box + gizmo live on the overlay, driven by the project.
+      const p = e.transform.position;
+      selBox.box.min.set(p[0] - 0.5, p[1] - 0.5, p[2] - 0.5);
+      selBox.box.max.set(p[0] + 0.5, p[1] + 0.5, p[2] + 0.5);
+      placeLiveGizmo(p);
+      setSelBoxVisible(state.mode === 'edit');
+      liveBounds(e.live.object).then((b) => {
+        if (b && state.selected === id && b.min && b.max) {
+          selBox.box.min.set(...b.min); selBox.box.max.set(...b.max);
+          setSelBoxVisible(state.mode === 'edit');
+        }
+      });
+    } else {
+      placeLiveGizmo(null);
+      frameSelection(viewObjects.get(id));
+      selBoxOverlay.visible = false;
+    }
   } else {
     hud.textContent = '未选中';
-    selBox.visible = false;
+    setSelBoxVisible(false);
+    placeLiveGizmo(null);
   }
   renderInspector();
   renderTree();
@@ -321,7 +473,8 @@ function renderInspector() {
   name.addEventListener('change', () => { e.name = name.value; renderTree(); });
   const eid = document.createElement('span');
   eid.className = 'insp-id';
-  eid.textContent = e.id;
+  eid.textContent = e.live ? `${e.id} <- 项目对象 ${e.live.object}` : e.id;
+  eid.style.color = e.live ? 'var(--ok)' : '';
   title.appendChild(name); title.appendChild(eid);
   body.appendChild(title);
 
@@ -341,13 +494,14 @@ function renderInspector() {
     const v = document.createElement('div');
     v.className = 'vec3';
     e.transform[key].forEach((val, i) => {
-      v.appendChild(numberInput(val, (nv) => {
+      v.appendChild(numberInput(val, async (nv) => {
         const arr = [...e.transform[key]];
         arr[i] = nv;
         doc.setTransform(id, key, arr, { source: 'human' });
+        // Linked project: the edit goes straight to the live object too.
+        if (e.live) await writeLiveTransform(id, key, arr);
         const o = viewObjects.get(id);
         if (o) { syncObject(o, e); frameSelection(o); }
-        pushCode();
       }));
     });
     row.appendChild(v);
@@ -395,7 +549,7 @@ function renderInspector() {
     actions.className = 'comp-actions';
     const rm = document.createElement('button');
     rm.textContent = '移除组件';
-    rm.onclick = () => { e.components.delete(c.id); renderInspector(); rebuildViews(); pushCode(); };
+    rm.onclick = () => { e.components.delete(c.id); renderInspector(); rebuildViews(); };
     actions.appendChild(rm);
     fields.appendChild(actions);
     g.appendChild(fields);
@@ -407,67 +561,204 @@ function onFieldChanged(id) {
   const e = doc.entities.get(id);
   const o = viewObjects.get(id);
   if (o && e) { rebuildViews(); select(id); }
-  pushCode();
 }
 
-// ---- code panel -------------------------------------------------------------------
+// ---- code editor (multi-tab textarea) ----------------------------------------------
+// Tabs map a workspace-relative path to { text, dirty, saved }. Edits are kept
+// in memory per tab and written to disk on Ctrl+S (or when the tab is switched
+// away from, see flushTab). Binary/oversized files are refused by the main
+// process and never reach here.
 
-let codeTimer = null;
-function pushCode() {
-  clearTimeout(codeTimer);
-  codeTimer = setTimeout(() => {
-    const view = document.getElementById('code-view');
-    if (!view) return;
-    // A script opened from the file explorer owns the code view; the scene
-    // export only takes over when no script is open.
-    if (fileState.open) return;
-    view.dataset.editing = '';
-    view.textContent = exportSceneJs();
-  }, 250);
+const tabs = new Map();        // path -> { text, dirty, lang, savedAt }
+let activeTab = null;
+
+function langOf(path) {
+  const ext = (path.split('.').pop() || '').toLowerCase();
+  return { js: 'JavaScript', mjs: 'JavaScript', cjs: 'JavaScript', ts: 'TypeScript', tsx: 'TypeScript (React)', jsx: 'JavaScript (React)', json: 'JSON', html: 'HTML', htm: 'HTML', css: 'CSS', md: 'Markdown', txt: 'Plain text', glsl: 'GLSL', vert: 'GLSL', frag: 'GLSL', wgsl: 'WGSL', svg: 'SVG', xml: 'XML', yml: 'YAML', yaml: 'YAML', toml: 'TOML', ini: 'INI', csv: 'CSV', bat: 'Batch', cmd: 'Batch', ps1: 'PowerShell', sh: 'Shell', loomweave: 'LoomWeave scene' }[ext] || ext.toUpperCase() || 'Plain text';
 }
+function tabIcon(path) {
+  const ext = (path.split('.').pop() || '').toLowerCase();
+  if (ext === 'json' || ext === 'loomweave') return '{}';
+  if (ext === 'html' || ext === 'htm') return '<>';
+  if (ext === 'css') return '#';
+  if (ext === 'md' || ext === 'txt') return 'M';
+  if (ext === 'ts' || ext === 'tsx') return 'TS';
+  if (ext === 'js' || ext === 'mjs' || ext === 'cjs' || ext === 'jsx') return 'JS';
+  return ext ? ext.slice(0, 2).toUpperCase() : '?';
+}
+function baseName(path) { return path.slice(path.lastIndexOf('/') + 1); }
 
-function exportSceneJs() {
-  const lines = [];
-  lines.push("// LoomWeave generated - human-confirmed scene");
-  lines.push("import * as THREE from 'three';");
-  lines.push('');
-  const world = [...doc.entities.values()].filter((e) => e.layer !== 'ui' && !e.pending);
-  let n = 0;
-  for (const e of world) {
-    const mesh = [...e.components.values()].find((c) => c.type === 'MeshRenderer');
-    const light = [...e.components.values()].find((c) => c.type === 'Light');
-    const v = `n${n++}`;
-    if (mesh) {
-      const geo = { box: 'BoxGeometry(1,1,1)', sphere: 'SphereGeometry(0.5,32,16)', plane: 'PlaneGeometry(1,1)', cylinder: 'CylinderGeometry(0.5,0.5,1,24)' }[mesh.fields.mesh] || 'BoxGeometry(1,1,1)';
-      lines.push(`// ${e.name} (${e.id})`);
-      lines.push(`const ${v} = new THREE.Mesh(new THREE.${geo}, new THREE.MeshStandardMaterial({ color: '${mesh.fields.color || '#c9c9c9'}' }));`);
-    } else if (light) {
-      lines.push(`// ${e.name} (${e.id})`);
-      lines.push(`const ${v} = new THREE.DirectionalLight('${light.fields.color}', ${Number(light.fields.intensity) || 1});`);
-    } else {
-      lines.push(`// ${e.name} (${e.id})`);
-      lines.push(`const ${v} = new THREE.Object3D();`);
-    }
-    lines.push(`${v}.position.set(${e.transform.position.join(', ')});`);
-    lines.push(`${v}.rotation.set(${e.transform.rotation.join(', ')});`);
-    lines.push(`${v}.scale.set(${e.transform.scale.join(', ')});`);
-    lines.push(`scene.add(${v});`);
-    lines.push('');
+const codeEl = () => document.getElementById('code-editor');
+
+async function openFile(path, { activate = true } = {}) {
+  if (!tabs.has(path)) {
+    const r = await lw().readFile(path);
+    if (!r?.ok) { log(`读取失败 ${path}: ${r?.error || ''}`, 'err'); toast('无法读取: ' + (r?.error || 'unknown')); return; }
+    tabs.set(path, { text: r.value, dirty: false, lang: langOf(path), savedAt: Date.now() });
+    log(`打开 ${path}`, 'ok');
   }
-  return lines.join('\n');
+  if (activate) {
+    if (activeTab && activeTab !== path) flushTab(activeTab);
+    activeTab = path;
+    state.view = 'code';
+    renderTabs();
+    renderEditor();
+    setView('code');
+  }
+  renderFiles();
+}
+
+// Write a dirty tab to disk. Called on save, tab switch and close.
+async function flushTab(path) {
+  const t = tabs.get(path);
+  if (!t || !t.dirty) return true;
+  const r = await lw().writeFile(path, t.text);
+  if (!r?.ok) { log(`保存失败 ${path}: ${r.error}`, 'err'); toast('保存失败: ' + r.error); return false; }
+  t.dirty = false; t.savedAt = Date.now();
+  setSaved('已保存', 'saved');
+  log(`已保存 ${path}`, 'ok');
+  renderTabs();
+  return true;
+}
+
+async function saveActiveTab() {
+  if (!activeTab) return;
+  const t = tabs.get(activeTab);
+  if (t) t.text = codeEl().value;
+  await flushTab(activeTab);
+}
+
+async function closeTab(path, { force = false } = {}) {
+  const t = tabs.get(path);
+  if (!t) return;
+  if (!force && t.dirty) {
+    const ok = await flushTab(path);
+    if (!ok) return; // keep the tab open so the user does not lose the edit
+  }
+  tabs.delete(path);
+  if (activeTab === path) {
+    const rest = [...tabs.keys()];
+    activeTab = rest.length ? rest[rest.length - 1] : null;
+    if (!activeTab) setView('viewport');
+  }
+  renderTabs(); renderEditor(); renderFiles();
+}
+
+function renderTabs() {
+  const bar = document.getElementById('editor-tabs');
+  bar.innerHTML = '';
+  if (!tabs.size) {
+    const hint = document.createElement('div');
+    hint.className = 'empty-hint';
+    hint.textContent = '没有打开的文件 - 在左侧资源管理器中点击一个文件';
+    bar.appendChild(hint);
+    return;
+  }
+  for (const path of tabs.keys()) {
+    const t = tabs.get(path);
+    const el = document.createElement('div');
+    el.className = 'editor-tab' + (path === activeTab ? ' active' : '');
+    el.dataset.path = path;
+    el.title = path;
+    el.innerHTML = `<span class="et-icon">${escapeHtml(tabIcon(path))}</span><span class="et-name">${escapeHtml(baseName(path))}</span>` + (t.dirty ? '<span class="dirty-dot" title="未保存"></span>' : '');
+    const x = document.createElement('span');
+    x.className = 'et-close'; x.textContent = 'x'; x.title = '关闭 (Ctrl+W)';
+    x.addEventListener('click', (ev) => { ev.stopPropagation(); closeTab(path); });
+    el.appendChild(x);
+    el.addEventListener('click', () => { if (activeTab !== path) openFile(path); });
+    el.addEventListener('auxclick', (ev) => { if (ev.button === 1) closeTab(path); });
+    bar.appendChild(el);
+  }
+  const sub = document.getElementById('tab-code-name');
+  if (sub) sub.textContent = activeTab ? baseName(activeTab) : '';
+}
+
+function renderEditor() {
+  const ta = codeEl();
+  const t = activeTab ? tabs.get(activeTab) : null;
+  ta.value = t ? t.text : '';
+  ta.readOnly = !t;
+  ta.placeholder = t ? '' : '在左侧资源管理器中选择一个文件开始编辑\n\nCtrl+S 保存 \u00b7 Ctrl+W 关闭标签 \u00b7 F5 运行项目';
+  document.getElementById('ed-lang').textContent = t ? t.lang : '-';
+  if (!t) { setSaved('', ''); document.getElementById('ed-cursor').textContent = '行 1, 列 1'; }
+  updateCursor();
+}
+
+function setSaved(text, cls) {
+  const el = document.getElementById('ed-saved');
+  el.textContent = text; el.className = cls || '';
+}
+
+function updateCursor() {
+  const ta = codeEl();
+  const upto = ta.value.slice(0, ta.selectionStart);
+  const lines = upto.split('\n');
+  document.getElementById('ed-cursor').textContent = `行 ${lines.length}, 列 ${lines[lines.length - 1].length + 1}`;
+}
+
+function wireEditor() {
+  const ta = codeEl();
+  ta.addEventListener('input', () => {
+    const t = activeTab ? tabs.get(activeTab) : null;
+    if (!t) return;
+    t.text = ta.value;
+    if (!t.dirty) { t.dirty = true; renderTabs(); }
+    setSaved('未保存', 'dirty');
+    updateCursor();
+  });
+  ta.addEventListener('keyup', updateCursor);
+  ta.addEventListener('click', updateCursor);
+  ta.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveActiveTab(); }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'w') { e.preventDefault(); if (activeTab) closeTab(activeTab); }
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      const s = ta.selectionStart, en = ta.selectionEnd;
+      ta.setRangeText('  ', s, en, 'end');
+      ta.dispatchEvent(new Event('input'));
+    }
+  });
+}
+
+// Switch which center pane is visible: the 3D viewport or the code editor.
+function setView(v) {
+  state.view = v;
+  document.querySelectorAll('.view-tab').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
+  document.getElementById('viewport-panel').classList.toggle('hidden', v !== 'viewport');
+  document.getElementById('editor-panel').classList.toggle('hidden', v !== 'code');
+  if (v === 'viewport') { resize(); layoutPreview(); }
+  // BrowserView must not cover the code editor: layoutPreview() hides it
+  // whenever the viewport pane is not the visible one.
+  schedulePreviewLayout();
 }
 
 // ---- console / toast -----------------------------------------------------------------
 
 function log(msg, kind = '') {
+  // Errors also go to the console so the main process mirrors them into
+  // loomweave.log (see attachConsoleLogging in main.cjs).
+  if (kind === 'err') console.error('[editor] ' + msg);
   const list = document.getElementById('log-list');
   const div = document.createElement('div');
   div.className = 'log-item ' + kind;
   const t = new Date().toLocaleTimeString();
   div.innerHTML = `<span class="t">${t}</span>${escapeHtml(msg)}`;
   list.prepend(div);
-  if (list.children.length > 200) list.lastChild.remove();
+  if (list.children.length > 300) list.lastChild.remove();
+  if (kind === 'err') addProblem(msg);
 }
+// "Problems" tab: current errors/warnings only (one row per message, latest first).
+function addProblem(msg) {
+  const list = document.getElementById('problem-list');
+  const div = document.createElement('div');
+  div.className = 'log-item err';
+  div.innerHTML = `${escapeHtml(msg)}<span class="t" style="margin-left:8px">${new Date().toLocaleTimeString()}</span>`;
+  list.prepend(div);
+  if (list.children.length > 100) list.lastChild.remove();
+}
+// Uncaught errors in the editor page end up in the log panel + loomweave.log.
+window.addEventListener('error', (e) => log(`未捕获错误: ${e.message} (${(e.filename || '').split('/').pop()}:${e.lineno})`, 'err'));
+window.addEventListener('unhandledrejection', (e) => log(`未处理的 Promise 拒绝: ${(e.reason && (e.reason.stack || e.reason.message)) || e.reason}`, 'err'));
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -482,26 +773,42 @@ function toast(msg) {
   toastTimer = setTimeout(() => el.classList.add('hidden'), 1800);
 }
 
+
 // ---- file explorer ----------------------------------------------------------------
 // The left column is a real file explorer over the open working directory.
 // Every operation goes through window.loomweave (preload IPC -> main process
 // Workspace), which confines every path to the workspace root on disk.
 
 const TEXT_EXT = /\.(js|mjs|cjs|ts|tsx|jsx|json|html|htm|css|md|txt|glsl|vert|frag|wgsl|svg|xml|yml|yaml|toml|ini|cfg|csv|bat|cmd|ps1|sh|loomweave)$/i;
-
-const fileState = { open: null, expanded: new Set(['']), dir: null, dirty: new Set() };
+const fileState = { expanded: new Set(['']), dir: null };
 let treeRefreshTimer = null;
+let selectedFilePath = null;
 
 function lw() { return window.loomweave; }
 function isTextFile(name) { return TEXT_EXT.test(name); }
-function fileIcon(name, kind) {
-  if (kind === 'dir') return 'D';
+
+// VSCode-like file-type SVGs (16px, currentColor).
+const ICONS = {
+  dir: '<svg viewBox="0 0 16 16"><path fill="currentColor" d="M1.5 3.5A1.5 1.5 0 0 1 3 2h3.2c.4 0 .78.16 1.06.44l.86.86H13a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 13 13H3a1.5 1.5 0 0 1-1.5-1.5v-8Zm1.5.5v7h10V5.5H7.6L6.5 4H3Z"/></svg>',
+  dirOpen: '<svg viewBox="0 0 16 16"><path fill="currentColor" d="M1.5 3.5A1.5 1.5 0 0 1 3 2h3.2c.4 0 .78.16 1.06.44l.86.86H13a1.5 1.5 0 0 1 1.5 1.5V7h-1.5V5.5H7.6L6.5 4H3v7h1.3L3 12.5A1.5 1.5 0 0 1 1.5 11v-7.5ZM6 8h8.3a1 1 0 0 1 .95 1.3l-1.3 4a1 1 0 0 1-.95.7H5.2a1 1 0 0 1-.95-1.3l1.3-4A1 1 0 0 1 6 8Z"/></svg>',
+  json: '<svg viewBox="0 0 16 16"><path fill="currentColor" d="M6 2 4 3v2c0 1.1-.4 1.9-1.2 2.4v.2C3.6 8.1 4 8.9 4 10v2l2 1v1l-3-1.3c-.6-.3-1-.9-1-1.6v-2c0-.6-.5-1-1-1.3V7.2C1.5 7 2 6.6 2 6V4c0-.7.4-1.3 1-1.6L6 1v1Zm4 0 2 1v2c0 1.1.4 1.9 1.2 2.4v.2C12.4 8.1 12 8.9 12 10v2l-2 1v1l3-1.3c.6-.3 1-.9 1-1.6v-2c0-.6.5-1 1-1.3V7.2c-.5-.2-1-.6-1-1.2V4c0-.7-.4-1.3-1-1.6L10 1v1Z"/></svg>',
+  html: '<svg viewBox="0 0 16 16"><path fill="currentColor" d="M5.5 3 2 8l3.5 5 1.2-.9L3.7 8l3-4.1L5.5 3Zm5 0-1.2 1L12.3 8l-3 4.1 1.2.9L14 8l-3.5-5Z"/></svg>',
+  css: '<svg viewBox="0 0 16 16"><path fill="currentColor" d="M3 2h10v1.5H8.8L6.5 12.5H11V14H1v-1.5h4.2L7.5 3.5H3V2Z"/></svg>',
+  md: '<svg viewBox="0 0 16 16"><path fill="currentColor" d="M1.5 3h13v10h-13V3Zm1.8 8h1.3V6.7L6 9.3l1.4-2.6V11h1.3V5H7.3L6 7.6 4.7 5H3.3v6Zm8.2 0h1.3V8.2h1.3c.9 0 1.4-.6 1.4-1.6S15 5 14.1 5h-2.6v6Zm1.3-4h1c.3 0 .5.2.5.6s-.2.6-.5.6h-1V7Z"/></svg>',
+  js: '<svg viewBox="0 0 16 16"><path fill="currentColor" d="M5.5 2h5c.3 0 .5.2.5.5v11c0 .3-.2.5-.5.5h-5a.5.5 0 0 1-.5-.5v-11c0-.3.2-.5.5-.5Zm.5 1.5v9h4v-9H6Zm1 7.2c.5 0 .8-.3.8-.8V7h-.9v2.6c0 .1 0 .2-.2.2-.1 0-.2-.1-.3-.2l-.6.5c.2.3.6.4 1.2.4Zm2.6-3c0-.5.4-.7 1-.7.4 0 .7.1 1 .3l-.3.7c-.2-.1-.4-.2-.6-.2-.1 0-.2 0-.2.1s.1.2.4.3c.6.2.8.4.8.9 0 .5-.4.8-1.1.8-.4 0-.8-.1-1.1-.4l.4-.6c.2.2.5.3.7.3.2 0 .3-.1.3-.2s-.1-.2-.4-.3c-.6-.2-.9-.4-.9-1Z"/></svg>',
+  ts: '<svg viewBox="0 0 16 16"><path fill="currentColor" d="M1.5 3h13v10h-13V3Zm6.6 1.8H4.4v1h1.6v4.6h1.2V5.8h1.6v-1Zm4.4 1.6c-.6-.4-1.4-.6-2.1-.4-1.1.2-1.7 1-1.5 1.9.1.6.7 1 1.5 1.2.5.1.7.2.7.4 0 .3-.4.4-.8.3-.5-.1-1-.3-1.4-.6l-.5.9c.6.5 1.4.7 2.2.6 1.1-.1 1.8-.8 1.7-1.7-.1-.7-.6-1-1.5-1.3-.5-.1-.7-.2-.7-.4 0-.2.3-.3.7-.3.4 0 .9.2 1.2.4l.5-.9Z"/></svg>',
+  file: '<svg viewBox="0 0 16 16"><path fill="currentColor" d="M4 1.5h5l3.5 3.5v9a.5.5 0 0 1-.5.5H4a.5.5 0 0 1-.5-.5v-12a.5.5 0 0 1 .5-.5Zm.8 1.3v11h6.4V5.5H8.8V2.8H4.8Zm4.8.3v1.7h1.7L9.6 3.1Z"/></svg>'
+};
+function fileIcon(name, kind, open) {
+  if (kind === 'dir') return open ? ICONS.dirOpen : ICONS.dir;
   const ext = name.split('.').pop().toLowerCase();
-  if (ext === 'json' || ext === 'loomweave') return '{}';
-  if (ext === 'html' || ext === 'htm') return '<>';
-  if (ext === 'css') return '#';
-  if (ext === 'md' || ext === 'txt') return 'M';
-  return 'J';
+  if (ext === 'json' || ext === 'loomweave') return ICONS.json;
+  if (ext === 'html' || ext === 'htm') return ICONS.html;
+  if (ext === 'css') return ICONS.css;
+  if (ext === 'md' || ext === 'txt') return ICONS.md;
+  if (ext === 'js' || ext === 'mjs' || ext === 'cjs' || ext === 'jsx') return ICONS.js;
+  if (ext === 'ts' || ext === 'tsx') return ICONS.ts;
+  return ICONS.file;
 }
 
 async function listDirSafe(rel) {
@@ -509,94 +816,207 @@ async function listDirSafe(rel) {
   return r?.ok ? r.value : { exists: false, entries: [] };
 }
 
+// Render the tree from the real directory listing. Directories expand in place
+// (state in fileState.expanded); the whole tree re-renders on change because
+// the watcher reports relative paths only and a flat re-render is cheap here.
 async function renderFiles() {
   if (!lw()) return;
   const root = document.getElementById('file-tree');
+  const scroll = root.scrollTop;
   root.innerHTML = '';
   if (!fileState.dir) {
-    root.innerHTML = '<p class="empty">未打开工作目录。点击顶栏"工作目录"选择一个项目文件夹。</p>';
+    root.innerHTML = '<p class="empty">未打开工作目录。点击顶栏"打开"选择一个项目文件夹。</p>';
     return;
   }
-  const addEntries = async (rel, depth, container) => {
-    const { entries } = await listDirSafe(rel);
-    for (const ent of entries) {
-      const div = document.createElement('div');
-      const isOpen = ent.kind === 'dir' && fileState.expanded.has(ent.path);
-      div.className = 'file-item' + (ent.kind === 'dir' ? ' dir' : '') + (fileState.open === ent.path ? ' selected' : '');
-      div.dataset.path = ent.path;
-      div.style.paddingLeft = (10 + depth * 12) + 'px';
-      const chev = ent.kind === 'dir' ? `<span class="chev">${isOpen ? 'v' : '>'}</span>` : '';
-      div.innerHTML = `${chev}<span class="ficon">${fileIcon(ent.name, ent.kind)}</span><span class="fname" title="${escapeHtml(ent.path)}">${escapeHtml(ent.name)}</span>`;
-      if (ent.kind === 'dir') {
-        div.addEventListener('click', () => { fileState.expanded.has(ent.path) ? fileState.expanded.delete(ent.path) : fileState.expanded.add(ent.path); renderFiles(); });
-        container.appendChild(div);
-        if (isOpen) {
-          const child = document.createElement('div');
-          child.className = 'file-children';
-          container.appendChild(child);
-          await addEntries(ent.path, depth + 1, child);
-        }
-      } else {
-        div.addEventListener('click', () => openFile(ent.path));
-        const tools = document.createElement('span');
-        tools.className = 'ftools';
-        if (isTextFile(ent.name)) {
-          const ed = document.createElement('button'); ed.className = 'fbtn'; ed.title = '编辑'; ed.textContent = 'e';
-          ed.addEventListener('click', (ev) => { ev.stopPropagation(); openFile(ent.path); });
-          tools.appendChild(ed);
-        }
-        const rn = document.createElement('button'); rn.className = 'fbtn'; rn.title = '重命名'; rn.textContent = 'r';
-        rn.addEventListener('click', (ev) => { ev.stopPropagation(); renameFile(ent.path); });
-        tools.appendChild(rn);
-        const del = document.createElement('button'); del.className = 'fbtn'; del.title = '删除'; del.textContent = 'x';
-        del.addEventListener('click', (ev) => { ev.stopPropagation(); removeFile(ent.path); });
-        tools.appendChild(del);
-        div.appendChild(tools);
-        container.appendChild(div);
-      }
-    }
-  };
-  await addEntries('', 0, root);
+  // Section head for the workspace root (Ardot: "LOOMWEAVE" row with chevron).
+  const head = document.createElement('div');
+  const rootOpen = fileState.expanded.has('');
+  head.className = 'file-item dir' + (rootOpen ? ' open' : '');
+  head.innerHTML = `<span class="chev${rootOpen ? ' open' : ''}">&#9654;</span><span class="ficon">${fileIcon('', 'dir', rootOpen)}</span><span class="fname">${escapeHtml(shortDir(fileState.dir))}</span>`;
+  head.addEventListener('click', () => { rootOpen ? fileState.expanded.delete('') : fileState.expanded.add(''); renderFiles(); });
+  root.appendChild(head);
+  if (rootOpen) {
+    const child = document.createElement('div');
+    child.className = 'file-children';
+    root.appendChild(child);
+    await addEntries('', 1, child);
+  }
+  root.scrollTop = scroll;
+  wireTreeDnd(root);
 }
+
+async function addEntries(rel, depth, container) {
+  const { entries } = await listDirSafe(rel);
+  if (!entries.length && depth === 1) {
+    const e = document.createElement('p'); e.className = 'empty'; e.style.paddingLeft = (8 + depth * 12) + 'px'; e.textContent = '空文件夹'; container.appendChild(e);
+  }
+  for (const ent of entries) {
+    const div = document.createElement('div');
+    const isOpen = ent.kind === 'dir' && fileState.expanded.has(ent.path);
+    const isSel = selectedFilePath === ent.path || activeTab === ent.path;
+    div.className = 'file-item' + (ent.kind === 'dir' ? ' dir' : '') + (isSel ? ' selected' : '');
+    div.dataset.path = ent.path;
+    div.dataset.kind = ent.kind;
+    div.style.paddingLeft = (depth * 12) + 'px';
+    const chev = ent.kind === 'dir' ? `<span class="chev${isOpen ? ' open' : ''}">&#9654;</span>` : '<span class="chev leaf">&#9654;</span>';
+    div.innerHTML = `${chev}<span class="ficon">${fileIcon(ent.name, ent.kind, isOpen)}</span><span class="fname" title="${escapeHtml(ent.path)}">${escapeHtml(ent.name)}</span>`;
+    if (ent.kind === 'dir') {
+      // Only the chevron toggles; clicking the name selects (and a second click
+      // toggles), like VSCode.
+      div.querySelector('.chev').addEventListener('click', (ev) => { ev.stopPropagation(); toggleDir(ent.path); });
+      div.addEventListener('click', () => { selectedFilePath = ent.path; if (isOpen === fileState.expanded.has(ent.path) && selectedFilePath === ent.path) toggleDir(ent.path); renderFiles(); });
+      container.appendChild(div);
+      if (isOpen) {
+        const child = document.createElement('div');
+        child.className = 'file-children';
+        container.appendChild(child);
+        await addEntries(ent.path, depth + 1, child);
+      }
+    } else {
+      div.addEventListener('click', () => { selectedFilePath = ent.path; if (isTextFile(ent.name)) openFile(ent.path); else toast('二进制或不支持的文件类型: ' + ent.name); });
+      div.addEventListener('dblclick', () => { if (!isTextFile(ent.name)) lw().openExternal(relUrl(ent.path)); });
+      container.appendChild(div);
+    }
+  }
+}
+function toggleDir(p) { fileState.expanded.has(p) ? fileState.expanded.delete(p) : fileState.expanded.add(p); renderFiles(); }
+function relUrl(p) { return (live.origin || '') + '/' + p.split('/').map(encodeURIComponent).join('/'); }
 
 function scheduleTreeRefresh() {
   clearTimeout(treeRefreshTimer);
   treeRefreshTimer = setTimeout(() => { renderFiles(); }, 150);
 }
 
-async function openFile(path) {
-  const r = await lw().readFile(path);
-  if (!r?.ok) { log(`读取失败 ${path}: ${r?.error || ''}`, 'err'); toast('无法读取: ' + (r?.error || 'unknown')); return; }
-  if (fileState.open && fileState.dirty.has(fileState.open)) await saveOpenFile(document.getElementById('code-view'));
-  fileState.open = path;
-  document.querySelector('[data-tab="code"]').click();
-  const view = document.getElementById('code-view');
-  view.textContent = r.value;
-  view.dataset.editing = path;
-  fileState.dirty.delete(path);
-  renderFiles();
-  log(`打开 ${path}`, 'ok');
+function expandTo(path) {
+  const parts = path.split('/');
+  let p = '';
+  for (let i = 0; i < parts.length - 1; i++) { p = p ? p + '/' + parts[i] : parts[i]; fileState.expanded.add(p); }
 }
 
-async function newFile() {
+// ---- explorer context menu + drag & drop --------------------------------------------
+
+const ctx = document.getElementById('ctx-menu');
+function hideCtx() { ctx.classList.add('hidden'); }
+window.addEventListener('pointerdown', (e) => { if (!ctx.contains(e.target)) hideCtx(); });
+window.addEventListener('blur', hideCtx);
+function showMenu(items, x, y) {
+  ctx.innerHTML = '';
+  for (const it of items) {
+    if (it === '-') { const s = document.createElement('div'); s.className = 'ctx-sep'; ctx.appendChild(s); continue; }
+    const el = document.createElement('div');
+    el.className = 'ctx-item' + (it.danger ? ' danger' : '');
+    el.innerHTML = `${escapeHtml(it.label)}${it.key ? `<span class="ctx-key">${escapeHtml(it.key)}</span>` : ''}`;
+    el.addEventListener('click', () => { hideCtx(); it.run(); });
+    ctx.appendChild(el);
+  }
+  ctx.classList.remove('hidden');
+  const r = ctx.getBoundingClientRect();
+  ctx.style.left = Math.min(x, innerWidth - r.width - 8) + 'px';
+  ctx.style.top = Math.min(y, innerHeight - r.height - 8) + 'px';
+}
+
+function wireTreeDnd(root) {
+  root.querySelectorAll('.file-item').forEach((el) => {
+    const path = el.dataset.path, kind = el.dataset.kind;
+    if (!path) return;
+    el.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      selectedFilePath = path;
+      const inTab = tabs.has(path);
+      const items = [];
+      if (kind === 'file') {
+        items.push({ label: '打开', run: () => openFile(path) });
+        if (inTab) items.push({ label: '关闭标签', key: 'Ctrl+W', run: () => closeTab(path) });
+        items.push({ label: '在系统浏览器打开', run: () => lw().openExternal(live.origin ? relUrl(path) : 'file:///' + fileState.dir.replace(/\\/g, '/') + '/' + path) });
+        items.push('-');
+      } else items.push({ label: '新建文件', run: () => newFile(path + '/') }, { label: '新建文件夹', run: () => newDir(path + '/') }, '-');
+      items.push({ label: '剪切', key: 'Ctrl+X', run: () => { clip = { path, cut: true }; toast('已剪切 ' + baseName(path)); } });
+      if (kind === 'file') items.push({ label: '复制', key: 'Ctrl+C', run: () => { clip = { path, cut: false }; toast('已复制 ' + baseName(path)); } });
+      if (clip) items.push({ label: '粘贴', key: 'Ctrl+V', run: () => pasteInto(kind === 'dir' ? path : parentOf(path)) });
+      items.push('-');
+      items.push({ label: '重命名', key: 'F2', run: () => renameFile(path) });
+      items.push({ label: '删除', key: 'Del', danger: true, run: () => removeFile(path) });
+      showMenu(items, e.clientX, e.clientY);
+    });
+    // Drag a file/dir onto a dir row to move it.
+    if (kind === 'file' || kind === 'dir') {
+      el.setAttribute('draggable', 'true');
+      el.addEventListener('dragstart', (e) => { e.dataTransfer.setData('text/lw-path', path); e.dataTransfer.effectAllowed = 'move'; });
+    }
+    if (kind === 'dir' || path === '') {
+      el.addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes('text/lw-path')) { e.preventDefault(); el.classList.add('drop-target'); } });
+      el.addEventListener('dragleave', () => el.classList.remove('drop-target'));
+      el.addEventListener('drop', async (e) => {
+        e.preventDefault(); el.classList.remove('drop-target');
+        const src = e.dataTransfer.getData('text/lw-path');
+        if (!src || src === path || path.startsWith(src + '/')) return;
+        const to = (path ? path + '/' : '') + baseName(src);
+        if (to === src) return;
+        const r = await lw().renameFile(src, to);
+        if (!r?.ok) { toast('移动失败: ' + r.error); log(`移动失败 ${src} -> ${to}: ${r.error}`, 'err'); return; }
+        if (tabs.has(src)) { const t = tabs.get(src); tabs.delete(src); tabs.set(r.value, t); if (activeTab === src) activeTab = r.value; }
+        expandTo(r.value); selectedFilePath = r.value;
+        await renderFiles(); renderTabs(); renderEditor();
+        log(`移动 ${src} -> ${r.value}`, 'ok');
+      });
+    }
+  });
+  // Drop on the root background = move to root.
+  root.addEventListener('dragover', (e) => { if (e.dataTransfer.types.includes('text/lw-path') && e.target === root) e.preventDefault(); });
+  root.addEventListener('drop', async (e) => {
+    if (e.target !== root) return;
+    const src = e.dataTransfer.getData('text/lw-path');
+    if (!src || !src.includes('/')) return;
+    const to = baseName(src);
+    const r = await lw().renameFile(src, to);
+    if (r?.ok) { if (tabs.has(src)) { const t = tabs.get(src); tabs.delete(src); tabs.set(r.value, t); if (activeTab === src) activeTab = r.value; } await renderFiles(); renderTabs(); log(`移动 ${src} -> ${r.value}`, 'ok'); }
+    else toast('移动失败: ' + r.error);
+  });
+}
+let clip = null;
+function parentOf(p) { const i = p.lastIndexOf('/'); return i < 0 ? '' : p.slice(0, i); }
+async function pasteInto(dir) {
+  if (!clip) return;
+  const to = (dir ? dir + '/' : '') + baseName(clip.path);
+  if (to === clip.path) return toast('目标与源相同');
+  const r = clip.cut ? await lw().renameFile(clip.path, to) : await lw().copyFile(clip.path, to);
+  if (!r?.ok) { toast((clip.cut ? '移动' : '复制') + '失败: ' + r.error); return; }
+  if (clip.cut) { if (tabs.has(clip.path)) { const t = tabs.get(clip.path); tabs.delete(clip.path); tabs.set(r.value, t); if (activeTab === clip.path) activeTab = r.value; } clip = null; }
+  expandTo(r.value); selectedFilePath = r.value;
+  await renderFiles(); renderTabs();
+}
+
+async function newFile(inDir = '') {
   if (!fileState.dir) return toast('先打开一个工作目录');
-  const name = prompt('新文件路径 (相对工作目录，可用 / 建子目录)', 'scripts/untitled.js');
+  const name = prompt('新文件路径 (相对工作目录，可用 / 建子目录)', (inDir ? inDir.replace(/\/$/, '') + '/' : '') + 'untitled.js');
   if (!name) return;
   const clean = name.trim().replace(/^\/+/, '');
   const r = await lw().createFile(clean);
   if (!r?.ok) { toast('新建失败: ' + r.error); log(`新建失败 ${clean}: ${r.error}`, 'err'); return; }
-  const parent = clean.includes('/') ? clean.slice(0, clean.lastIndexOf('/')) : '';
-  for (let p = parent; p; p = p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '') fileState.expanded.add(p);
+  expandTo(r.value); selectedFilePath = r.value;
   await renderFiles();
-  if (isTextFile(clean)) await openFile(clean);
-  log(`新建 ${clean}`, 'ok');
+  if (isTextFile(clean)) await openFile(r.value);
+  log(`新建 ${r.value}`, 'ok');
+}
+
+async function newDir(inDir = '') {
+  if (!fileState.dir) return toast('先打开一个工作目录');
+  const name = prompt('新文件夹路径 (相对工作目录)', (inDir ? inDir.replace(/\/$/, '') + '/' : '') + 'new-folder');
+  if (!name) return;
+  const clean = name.trim().replace(/^\/+/, '');
+  const r = await lw().createDir(clean);
+  if (!r?.ok) { toast('新建失败: ' + r.error); return; }
+  expandTo(r.value); fileState.expanded.add(r.value);
+  await renderFiles();
+  log(`新建文件夹 ${r.value}`, 'ok');
 }
 
 async function removeFile(path) {
   if (!confirm(`删除 ${path} ? 此操作不可撤销 (走系统磁盘)。`)) return;
   const r = await lw().deleteFile(path);
   if (!r?.ok) { toast('删除失败: ' + r.error); log(`删除失败 ${path}: ${r.error}`, 'err'); return; }
-  if (fileState.open === path) { fileState.open = null; const v = document.getElementById('code-view'); v.dataset.editing = ''; pushCode(); }
+  if (tabs.has(path)) await closeTab(path, { force: true });
+  if (selectedFilePath === path) selectedFilePath = null;
   await renderFiles();
   log(`删除 ${path}`, 'ok');
 }
@@ -606,40 +1026,10 @@ async function renameFile(path) {
   if (!to || to === path) return;
   const r = await lw().renameFile(path, to.trim());
   if (!r?.ok) { toast('重命名失败: ' + r.error); log(`重命名失败 ${path}: ${r.error}`, 'err'); return; }
-  if (fileState.open === path) fileState.open = r.value;
-  const v = document.getElementById('code-view');
-  if (v.dataset.editing === path) v.dataset.editing = r.value;
+  if (tabs.has(path)) { const t = tabs.get(path); tabs.delete(path); tabs.set(r.value, t); if (activeTab === path) activeTab = r.value; renderTabs(); }
+  if (selectedFilePath === path) selectedFilePath = r.value;
   await renderFiles();
   log(`重命名 ${path} -> ${r.value}`, 'ok');
-}
-
-// Code tab: editable when a file is open; Ctrl+S / blur writes to disk.
-function wireCodeEditing() {
-  const view = document.getElementById('code-view');
-  view.setAttribute('contenteditable', 'true');
-  view.setAttribute('spellcheck', 'false');
-  view.addEventListener('blur', () => saveOpenFile(view));
-  view.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveOpenFile(view); }
-    if (e.key === 'Tab') { e.preventDefault(); document.execCommand('insertText', false, '  '); }
-  });
-  view.addEventListener('input', () => {
-    if (view.dataset.editing) { fileState.dirty.add(view.dataset.editing); setCodeDirty(true); }
-  });
-}
-
-function setCodeDirty(on) {
-  document.getElementById('code-view').classList.toggle('dirty', on);
-}
-
-async function saveOpenFile(view) {
-  const path = view.dataset.editing;
-  if (!path) return;
-  const r = await lw().writeFile(path, view.innerText);
-  if (!r?.ok) { log(`保存失败 ${path}: ${r.error}`, 'err'); toast('保存失败: ' + r.error); return; }
-  fileState.dirty.delete(path);
-  setCodeDirty(false);
-  log(`已保存 ${path}`, 'ok');
 }
 
 // ---- working directory ---------------------------------------------------------------
@@ -652,6 +1042,7 @@ async function initWorkspace() {
   document.getElementById('btn-recent-dirs').onclick = showRecentDirs;
   lw().onWorkspaceChanged(applyWorkspace);
   lw().onFsChanged(() => scheduleTreeRefresh());
+  lw().onPreviewMessage((type, detail) => onPreviewMessage(type, detail));
 }
 
 async function openWorkspaceDialog() {
@@ -670,27 +1061,460 @@ async function showRecentDirs() {
   await lw().openWorkspace(dir);
 }
 
+function showNoWorkspace() {
+  fileState.dir = null;
+  document.getElementById('project-name').textContent = '未打开';
+  renderFiles();
+}
+
 function shortDir(p) { return p ? p.split(/[\\/]/).pop() : ''; }
 
 async function applyWorkspace(dir) {
   fileState.dir = dir;
   fileState.expanded = new Set(['']);
   const nameEl = document.getElementById('project-name');
-  nameEl.textContent = shortDir(dir);
+  nameEl.textContent = dir;
   nameEl.title = dir;
-  document.getElementById('files-title').textContent = '文件 - ' + shortDir(dir);
+  nameEl.classList.remove('muted');
   // The scene document lives in the working directory too. Load it if present.
   const res = await lw().loadDoc('scene.loomweave.json');
   if (res?.ok && res.value) {
-    try { doc.load(res.value); rebuildViews(); renderTree(); refreshPending(); pushCode(); log('已加载 scene.loomweave.json', 'ok'); }
+    try { doc.load(res.value); rebuildViews(); renderTree(); refreshPending(); log('已加载 scene.loomweave.json', 'ok'); }
     catch (err) { log(`场景文件解析失败: ${err.message}`, 'err'); }
   }
-  fileState.open = null;
-  fileState.dirty.clear();
-  document.getElementById('code-view').dataset.editing = '';
   await renderFiles();
+  await refreshProject();
   snapshotAndBroadcast('workspace');
 }
+
+// ---- live project link -------------------------------------------------------------------
+// A "project" is the open directory. Scenes are discovered from its import
+// graph (electron/scenes.cjs). Opening a scene runs the project's real entry
+// in a BrowserView (a separate renderer process, see main.cjs preview:open) so
+// the project's WebGL context never shares a GPU channel with the editor's.
+// The project calls mountLoomWeave() from the bridge preload; the editor then
+// reads and nudges those live objects through the main-process relay. It
+// never builds a second copy of the scene.
+
+const live = {
+  config: null,        // loomweave.project.json contents
+  origin: null,        // our static server origin (entry projects)
+  scenes: [],          // discovered scenes
+  activeScene: null,   // scene id currently open
+  handle: null,        // { mode, hasScene, ... } reported by the preview
+  mounted: false,
+  error: null,
+  devUrl: null
+};
+
+async function refreshProject() {
+  const [status, scenes] = await Promise.all([lw().projectStatus(), lw().projectScenes()]);
+  live.scenes = scenes?.ok ? scenes.value.scenes || [] : [];
+  live.config = status?.ok ? status.value.config : null;
+  live.origin = status?.ok ? status.value.origin : null;
+  renderProjectHome();
+}
+
+function renderProjectHome() {
+  const home = document.getElementById('project-home');
+  const list = document.getElementById('ph-scenes');
+  const hasOpen = !!live.activeScene || live.mounted;
+  home.classList.toggle('hidden', hasOpen);
+  document.getElementById('preview-host').classList.toggle('hidden', !hasOpen);
+  overlayCanvas.style.display = hasOpen ? 'block' : 'none';
+  schedulePreviewLayout();
+  list.innerHTML = '';
+  if (!fileState.dir) { list.innerHTML = '<p class="ph-empty">先打开一个工作目录。</p>'; return; }
+  if (!live.scenes.length) {
+    list.innerHTML = '<p class="ph-empty">没有从 import 图里识别到场景（需要 new THREE.Scene / WebGLRenderer / getContext("2d") 等特征）。可在下方手动新建或链接入口。</p>';
+    return;
+  }
+  for (const s of live.scenes) {
+    const card = document.createElement('button');
+    card.className = 'ph-scene' + (live.activeScene === s.id ? ' active' : '');
+    card.dataset.scene = s.id;
+    card.innerHTML = `
+      <span class="ph-scene-head"><span class="ph-scene-name">${escapeHtml(s.name)}</span><span class="ph-scene-mode m${s.mode}">${s.mode.toUpperCase()}</span></span>
+      <span class="ph-scene-entry" title="${escapeHtml(s.entry)}">入口 ${escapeHtml(s.entry)}</span>
+      <details class="ph-scene-files"><summary>${s.files.length} 个文件归入此场景</summary><ul>${s.files.map((f) => `<li>${escapeHtml(f)}</li>`).join('')}</ul></details>`;
+    card.addEventListener('click', (ev) => { if (ev.target.closest('details')) return; openScene(s); });
+    list.appendChild(card);
+  }
+}
+
+async function openScene(s, { devUrl } = {}) {
+  const mode = s?.mode || document.getElementById('ph-mode').value;
+  const entry = s?.entry || document.getElementById('ph-entry').value.trim();
+  const r = await lw().projectCreate({ mode, entry, scaffold: !s });
+  if (!r?.ok) { toast('无法打开场景: ' + r.error); log(`打开场景失败: ${r.error}`, 'err'); live.error = r.error; return false; }
+  live.config = r.value.config; live.origin = r.value.origin;
+  live.activeScene = s?.id || null; live.error = null; live.mounted = false; live.handle = null;
+  live.devUrl = devUrl || null;
+  await loadPreview();
+  log(`打开场景 ${s ? s.name : entry} (${mode.toUpperCase()})`, 'ok');
+  renderProjectHome();
+  return true;
+}
+
+// Start (or restart) the embedded browser on the project URL. The BrowserView
+// lives in the main process; we only pass the URL and later its rectangle.
+async function loadPreview() {
+  const url = live.devUrl || live.origin;
+  if (!url) { setPreviewStatus('项目没有可运行的地址', 'err'); return; }
+  live.mounted = false; live.handle = null; live.error = null;
+  setPreviewStatus('加载中...', '');
+  const r = await lw().previewOpen(url);
+  if (!r?.ok) { setPreviewStatus('无法启动预览: ' + (r.error || ''), 'err'); log(`预览启动失败: ${r.error}`, 'err'); return; }
+  schedulePreviewLayout();
+}
+
+function setPreviewStatus(text, kind) {
+  const el = document.getElementById('preview-status');
+  el.textContent = text; el.className = kind || 'muted';
+}
+
+// Messages relayed from the BrowserView's preload via the main process.
+const previewEvents = [];
+// RPC into the project page: main runs window.__loomweave[method](args) in the
+// BrowserView through executeJavaScript and returns the value. 4s timeout so a
+// dead preview never hangs the editor.
+let execSeq = 0;
+function liveExec(method, ...args) {
+  if (!live.mounted) return Promise.resolve(null);
+  const id = ++execSeq;
+  const r = lw().previewExec(id, method, args);
+  const timeout = new Promise((resolve) => setTimeout(() => resolve(null), 4000));
+  return Promise.race([r.then((v) => (v?.ok ? v.value : null)).catch(() => null), timeout]);
+}
+async function onPreviewMessage(type, detail) {
+  previewEvents.push(type);
+  if (type === 'ready') { log(`预览就绪 ${detail?.href || ''}`); return; }
+  if (type === 'error') { live.error = String(detail || ''); setPreviewStatus('项目报错: ' + live.error.slice(0, 120), 'err'); log(`[项目错误] ${live.error}`, 'err'); return; }
+  if (type === 'click') { handleLiveClick(detail); return; }
+  if (type === 'mounted') {
+    live.mounted = true; live.handle = detail || {}; live.error = null;
+    setPreviewStatus(`已连接 (${detail?.mode || live.config?.mode || ''}): scene=${detail?.hasScene ? 'y' : 'n'} camera=${detail?.hasCamera ? 'y' : 'n'} canvas=${detail?.hasCanvas ? 'y' : 'n'} objects=${detail?.hasObjects ? 'y' : 'n'}`, 'on');
+    log(`项目已挂载 LoomWeave: ${JSON.stringify(detail)}`, 'ok');
+    try {
+      renderProjectHome();
+      await syncLiveCamera();
+      seedOrbitFromCamera();
+      await syncLiveIntoDoc();
+    } catch (err) {
+      live.error = String(err && err.stack || err);
+      log(`连接项目失败: ${live.error}`, 'err');
+    }
+  }
+}
+
+// Pull the project's live objects into the document as a mirror so the
+// hierarchy/inspector show the real objects. Each live object maps to one
+// entity (id = lw_<objectId>); transforms are read from the project, and
+// edits made here are written straight back through the handle.
+async function syncLiveIntoDoc() {
+  const ids = await liveExec('listObjects');
+  if (!ids || !ids.length) { log('项目没有登记 objects（在 mountLoomWeave 里传 objects:{id:obj}）', ''); return; }
+  applyingRemote = true;
+  doc.beginAction('syncLive');
+  let added = 0, updated = 0;
+  for (const oid of ids) {
+    const eid = 'ent_live_' + oid.replace(/[^a-z0-9_]+/gi, '_').toLowerCase();
+    const data = await liveExec('read', oid);
+    if (!data) continue;
+    let e = doc.entities.get(eid);
+    if (!e) {
+      e = doc.addEntity({ id: eid, name: data.name || oid, layer: live.config?.mode === '2d' ? 'ui' : 'world' });
+      e.live = { object: oid, scene: live.activeScene };
+      added++;
+    }
+    if (data.position) doc.setTransform(eid, 'position', data.position.map(Number), { source: 'live' });
+    if (data.rotation) doc.setTransform(eid, 'rotation', data.rotation.map(Number), { source: 'live' });
+    if (data.scale) doc.setTransform(eid, 'scale', data.scale.map(Number), { source: 'live' });
+    if (data.bounds) e.liveBounds = data.bounds;
+    updated++;
+  }
+  doc.endAction();
+  applyingRemote = false;
+  rebuildViews(); renderTree();
+  log(`已镜像 ${ids.length} 个项目对象到层级 (新增 ${added}, 更新 ${updated})`, 'ok');
+}
+
+// Write a transform change back to the project. Called from the inspector.
+async function writeLiveTransform(entityId, key, arr) {
+  const e = doc.entities.get(entityId);
+  if (!e?.live) return false;
+  const ok = await liveExec('write', e.live.object, key === 'position' ? { position: arr } : key === 'rotation' ? { rotation: arr } : { scale: arr });
+  if (ok) { await liveExec('redraw'); log(`写入项目对象 ${e.live.object}.${key}`, 'ok'); }
+  return !!ok;
+}
+
+// Pick inside the project by normalised viewport coordinates.
+async function pickLive(nx, ny) {
+  return liveExec('pick', nx, ny);
+}
+
+async function refreshLiveObjects() {
+  if (!live.mounted) return;
+  applyingRemote = true;
+  for (const e of doc.entities.values()) {
+    if (!e.live) continue;
+    const d = await liveExec('read', e.live.object);
+    if (!d) continue;
+    if (d.position) doc.setTransform(e.id, 'position', d.position.map(Number), { source: 'live' });
+    if (d.rotation) doc.setTransform(e.id, 'rotation', d.rotation.map(Number), { source: 'live' });
+    if (d.scale) doc.setTransform(e.id, 'scale', d.scale.map(Number), { source: 'live' });
+  }
+  applyingRemote = false;
+  rebuildViews(); renderTree();
+}
+
+// ---- live overlay: selection + gizmo above the running project -----------------------------
+//
+// The project owns its canvas (inside the BrowserView). The editor keeps a
+// transparent canvas above it that draws the selection box and the move
+// gizmo, and routes pointer events: left click = pick through the project,
+// drag on a gizmo axis = move that object, Alt+drag = orbit (camera changes
+// are written back through the handle when the project exposes camera).
+
+// Build a camera whose projection/view matches the project's camera so the
+// overlay lines up pixel-for-pixel with what the project drew.
+async function syncLiveCamera() {
+  const info = await liveExec('camera');
+  if (!info) { liveCam = null; return null; }
+  liveCamInfo = info;
+  if (!liveCam || liveCam.userData.type !== info.type) {
+    liveCam = info.type === 'ortho'
+      ? new THREE.OrthographicCamera(-1, 1, 1, -1, -1000, 1000)
+      : new THREE.PerspectiveCamera(50, 1, 0.01, 1000);
+    liveCam.userData.type = info.type;
+  }
+  // Projection and world matrices are copied verbatim: no need to know fov/aspect.
+  liveCam.projectionMatrix.fromArray(info.projection);
+  liveCam.projectionMatrixInverse.copy(liveCam.projectionMatrix).invert();
+  liveCam.matrixWorld.fromArray(info.world);
+  liveCam.matrixWorldInverse.fromArray(info.view);
+  liveCam.matrixAutoUpdate = false;
+  liveCam.matrixWorldAutoUpdate = false;
+  return liveCam;
+}
+
+// Apply the editor's orbit state to the PROJECT's camera (through the bridge)
+// and mirror the result into liveCam so the gizmo overlay stays aligned.
+// Navigation is therefore real: the project re-renders from the new view.
+async function applyLiveOrbit() {
+  const t = liveOrbit.target;
+  const pos = [
+    t.x + liveOrbit.dist * Math.sin(liveOrbit.phi) * Math.sin(liveOrbit.theta),
+    t.y + liveOrbit.dist * Math.cos(liveOrbit.phi),
+    t.z + liveOrbit.dist * Math.sin(liveOrbit.phi) * Math.cos(liveOrbit.theta)
+  ];
+  await liveExec('setCamera', pos, [t.x, t.y, t.z]);
+  await syncLiveCamera();
+  if (!liveCam) return;
+  // Orbit controls on the project may reject the write (e.g. OrbitControls
+  // with damping): fall back to the editor-side camera so the gizmo still moves.
+  liveCam.position.set(pos[0], pos[1], pos[2]);
+  liveCam.lookAt(t);
+  liveCam.updateMatrixWorld(true);
+  liveCam.matrixWorldInverse.copy(liveCam.matrixWorld).invert();
+}
+
+// Seed the orbit state from the project camera so the first drag continues
+// from where the project's own view left off.
+function seedOrbitFromCamera() {
+  if (!liveCamInfo?.position) return;
+  const p = liveCamInfo.position;
+  const t = liveOrbit.target;
+  const d = new THREE.Vector3(p[0] - t.x, p[1] - t.y, p[2] - t.z);
+  liveOrbit.dist = Math.max(0.5, d.length());
+  liveOrbit.phi = Math.acos(Math.max(-1, Math.min(1, d.y / liveOrbit.dist)));
+  liveOrbit.theta = Math.atan2(d.x, d.z);
+}
+
+// Unproject normalised overlay coords to a ray in the project's world space.
+function overlayRay(nx, ny) {
+  const rc = new THREE.Raycaster();
+  rc.setFromCamera(new THREE.Vector2(nx, ny), liveCam);
+  return rc.ray;
+}
+
+// Dragging an object: intersect the pointer ray with a plane facing the
+// camera through the object's origin, then move by the delta.
+let liveDrag = null;
+function beginLiveDrag(eid, nx, ny, axis) {
+  const ent = doc.entities.get(eid);
+  if (!ent?.live) return false;
+  const p = new THREE.Vector3(...ent.transform.position);
+  const n = liveCam.getWorldDirection(new THREE.Vector3()).negate();
+  let plane;
+  if (axis === 'x') plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -p.y);      // drag X in the XZ-ish plane
+  else if (axis === 'z') plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -p.y);
+  else if (axis === 'y') plane = new THREE.Plane(new THREE.Vector3(1, 0, 0), -p.x); // drag Y in a side plane
+  else plane = new THREE.Plane(n, -p.dot(n));                                         // free: camera-facing
+  const hit = overlayRay(nx, ny).intersectPlane(plane, new THREE.Vector3());
+  liveDrag = { eid, axis, plane, start: hit ? hit.clone() : p.clone(), origin: p.clone(), object: ent.live.object, baseBox: selBox.box.clone() };
+  return true;
+}
+
+function moveLiveDrag(nx, ny) {
+  if (!liveDrag) return;
+  const ray = overlayRay(nx, ny);
+  const hit = ray.intersectPlane(liveDrag.plane, new THREE.Vector3());
+  if (!hit) return;
+  let delta = hit.clone().sub(liveDrag.start);
+  if (liveDrag.axis === 'x') delta = new THREE.Vector3(delta.x, 0, 0);
+  if (liveDrag.axis === 'y') delta = new THREE.Vector3(0, delta.y, 0);
+  if (liveDrag.axis === 'z') delta = new THREE.Vector3(0, 0, delta.z);
+  const np = liveDrag.origin.clone().add(delta);
+  const arr = [np.x, np.y, np.z];
+  applyingRemote = true;
+  doc.setTransform(liveDrag.eid, 'position', arr, { source: 'live' });
+  applyingRemote = false;
+  placeLiveGizmo(arr);
+  selBox.box.copy(liveDrag.baseBox).translate(delta);
+  liveExec('write', liveDrag.object, { position: arr });
+}
+
+function endLiveDrag() {
+  if (!liveDrag) return;
+  const ent = doc.entities.get(liveDrag.eid);
+  liveDrag = null;
+  if (ent) { log(`移动项目对象 ${ent.live.object}`, 'ok'); select(ent.id); }
+}
+
+function overlayNDC(e) {
+  const r = overlayCanvas.getBoundingClientRect();
+  return [((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1];
+}
+
+let overlayDragging = null;
+overlayCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
+overlayCanvas.addEventListener('pointerdown', async (e) => {
+  if (e.target !== overlayCanvas) return;
+  const [nx, ny] = overlayNDC(e);
+  // Blender navigation: middle drag = orbit, Shift+middle = pan, wheel = zoom.
+  // Left click = select / drag the gizmo.
+  if (e.button === 1) {
+    e.preventDefault();
+    overlayDragging = { kind: e.shiftKey ? 'pan' : 'orbit', x: e.clientX, y: e.clientY };
+    overlayCanvas.setPointerCapture(e.pointerId);
+    return;
+  }
+  if (e.button !== 0) return;
+  await syncLiveCamera();
+  const axis = pickGizmo(nx, ny);
+  if (axis && state.selected) {
+    overlayDragging = { kind: 'object', pointerId: e.pointerId };
+    overlayCanvas.setPointerCapture(e.pointerId);
+    beginLiveDrag(state.selected, nx, ny, axis);
+    return;
+  }
+  await pick(e);
+});
+overlayCanvas.addEventListener('pointermove', async (e) => {
+  if (!overlayDragging) {
+    // Hover cursor over gizmo handles.
+    if (liveGizmo.visible && liveCam) {
+      const [nx, ny] = overlayNDC(e);
+      overlayCanvas.style.cursor = pickGizmo(nx, ny) ? 'grab' : 'default';
+    }
+    return;
+  }
+  const [nx, ny] = overlayNDC(e);
+  if (overlayDragging.kind === 'object') { moveLiveDrag(nx, ny); return; }
+  const dx = e.clientX - overlayDragging.x, dy = e.clientY - overlayDragging.y;
+  overlayDragging.x = e.clientX; overlayDragging.y = e.clientY;
+  if (overlayDragging.kind === 'orbit') {
+    liveOrbit.theta -= dx * 0.006;
+    liveOrbit.phi = Math.max(0.05, Math.min(Math.PI - 0.05, liveOrbit.phi - dy * 0.006));
+    await applyLiveOrbit();
+  } else {
+    const right = new THREE.Vector3().setFromMatrixColumn(liveCam.matrixWorld, 0);
+    const up = new THREE.Vector3().setFromMatrixColumn(liveCam.matrixWorld, 1);
+    const s = liveOrbit.dist * 0.0015;
+    liveOrbit.target.addScaledVector(right, -dx * s).addScaledVector(up, dy * s);
+    await applyLiveOrbit();
+  }
+});
+overlayCanvas.addEventListener('pointerup', (e) => {
+  if (overlayDragging?.kind === 'object') endLiveDrag();
+  overlayDragging = null;
+});
+overlayCanvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  liveOrbit.dist = Math.max(0.5, Math.min(200, liveOrbit.dist * (1 + e.deltaY * 0.001)));
+  applyLiveOrbit();
+}, { passive: false });
+
+
+function initProjectHome() {
+  document.querySelectorAll('.ph-card').forEach((b) => b.addEventListener('click', () => openScene(null, {})));
+  document.getElementById('ph-link').onclick = () => { const v = document.getElementById('ph-entry').value.trim(); if (!v) return toast('填入口文件'); openScene(null, {}); };
+  document.getElementById('ph-connect').onclick = () => {
+    const v = document.getElementById('ph-devurl').value.trim();
+    if (!/^https?:\/\//.test(v)) return toast('填 http(s):// 开头的 dev server 地址');
+    lw().projectConfig({ devUrl: v }).then((r) => { if (r?.ok) { live.devUrl = v; loadPreview(); } else toast(r.error); });
+  };
+  document.getElementById('btn-preview-reload').onclick = () => { if (live.activeScene || live.mounted) loadPreview(); };
+  document.getElementById('btn-preview-detach').onclick = () => stopPreview();
+  // Run / external browser: the embedded browser is the preview; the external
+  // one opens the same URL in the user's default browser.
+  document.getElementById('btn-preview-browser').onclick = () => {
+    if (live.mounted || live.activeScene) { stopPreview(); return; }
+    if (live.scenes.length) openScene(live.scenes[0]);
+    else openScene(null, {});
+  };
+  document.getElementById('btn-preview-external').onclick = async () => {
+    const url = live.devUrl || live.origin || (live.config ? await lw().projectOpen().then((r) => r?.ok ? r.value : null).catch(() => null) : null);
+    if (!url) return toast('没有可运行的项目地址');
+    lw().openExternal(url);
+  };
+  document.getElementById('ai-copilot-entry').onclick = () => toast('AI 副驾: 通过 MCP 连接 (见 mcp/README) - Ctrl+K 待实现');
+  document.getElementById('cam-preset').onchange = (e) => {
+    const v = e.target.value;
+    if (live.mounted) {
+      // Same presets against the project camera.
+      const t = liveOrbit.target;
+      const dist = liveOrbit.dist;
+      const set = { persp: [Math.PI / 4, Math.PI / 3], front: [0, Math.PI / 2], top: [0, 0.001], right: [Math.PI / 2, Math.PI / 2] }[v];
+      if (set) { liveOrbit.theta = set[0]; liveOrbit.phi = set[1]; liveOrbit.dist = dist; applyLiveOrbit(); }
+    } else {
+      const set = { persp: [Math.PI / 4, Math.PI / 3.2, 11], front: [0, Math.PI / 2, 11], top: [0, 0.001, 11], right: [Math.PI / 2, Math.PI / 2, 11] }[v];
+      if (set) { cam.theta = set[0]; cam.phi = set[1]; cam.dist = set[2]; applyCam(); updateZoomLabel(); }
+    }
+  };
+}
+
+async function stopPreview() {
+  await lw().previewClose();
+  live.activeScene = null; live.mounted = false; live.devUrl = null; live.handle = null; liveCam = null;
+  select(null);
+  renderProjectHome(); log('已停止预览', '');
+  document.getElementById('btn-preview-browser').classList.remove('running');
+  document.getElementById('btn-preview-browser').innerHTML = '&#9654; 运行';
+}
+
+// Keep the main-process BrowserView aligned with #preview-browser-host. The
+// host reports its rectangle in window coordinates; the main process clamps it
+// and hides the view when the rectangle is empty (pane collapsed / hidden).
+let previewLayoutTimer = null;
+function schedulePreviewLayout() { clearTimeout(previewLayoutTimer); previewLayoutTimer = setTimeout(layoutPreview, 30); }
+async function layoutPreview() {
+  const running = live.activeScene || live.mounted;
+  if (!running || !lw()?.previewBounds) return;
+  const host = document.getElementById('preview-browser-host');
+  const r = host.getBoundingClientRect();
+  const onScreen = state.view === 'viewport' && r.width > 0 && r.height > 0;
+  const runningBtn = document.getElementById('btn-preview-browser');
+  runningBtn.classList.toggle('running', !!running);
+  runningBtn.innerHTML = running ? '&#9632; 停止' : '&#9654; 运行';
+  // getBoundingClientRect is in CSS px relative to the window's client area,
+  // which is exactly what BrowserView.setBounds expects.
+  await lw().previewBounds(onScreen ? { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) } : null);
+}
+window.addEventListener('resize', schedulePreviewLayout);
+new ResizeObserver(() => schedulePreviewLayout()).observe(document.getElementById('center-body'));
+
 
 // ---- AI bridge + pending drawer --------------------------------------------------------
 
@@ -766,6 +1590,8 @@ const bridge = new Bridge({
     if (msg.type === 'listFiles') { handleListFiles(rid); return; }
     if (msg.type === 'readFile') { handleReadFile(rid, msg.payload?.path); return; }
     if (msg.type === 'writeFile') { handleWriteFile(rid, msg.payload); return; }
+    if (msg.type === 'listScenes') { handleListScenes(rid); return; }
+    if (msg.type === 'openScene') { handleOpenScene(rid, msg.payload || {}); return; }
     if (msg.type === 'openWorkspace') {
       const p = msg.payload || {};
       const r = awaitableWorkspace(p.dir);
@@ -789,6 +1615,33 @@ async function listWorkspaceFiles(dir, depth, out, max) {
   return out;
 }
 
+async function handleListScenes(rid) {
+  try {
+    if (!fileState.dir) { bridge.ack(rid, { ok: false, error: 'no workspace open' }); return; }
+    const r = await lw().projectScenes();
+    if (!r?.ok) { bridge.ack(rid, { ok: false, error: r.error }); return; }
+    bridge.ack(rid, { ok: true, dir: fileState.dir, files: r.value.files, scenes: r.value.scenes });
+  } catch (err) { bridge.ack(rid, { ok: false, error: String(err.message) }); }
+}
+
+async function handleOpenScene(rid, p) {
+  try {
+    if (!fileState.dir) { bridge.ack(rid, { ok: false, error: 'no workspace open' }); return; }
+    let scene = null;
+    if (p.sceneId) scene = live.scenes.find((s) => s.id === p.sceneId) || null;
+    if (!scene && p.entry) scene = { id: null, name: String(p.entry).split('/').pop().replace(/\.[^.]+$/, ''), mode: p.mode || '3d', entry: p.entry, files: [] };
+    if (!scene) {
+      // Refresh the discovery once; the agent may call this right after opening.
+      await refreshProject();
+      scene = live.scenes.find((s) => s.id === p.sceneId) || null;
+    }
+    if (!scene) { bridge.ack(rid, { ok: false, error: 'scene not found; call loomweave_list_scenes' }); return; }
+    const ok = await openScene(scene);
+    if (!ok) { bridge.ack(rid, { ok: false, error: live.error || 'failed to open scene' }); return; }
+    bridge.ack(rid, { ok: true, scene, origin: live.origin, mounted: live.mounted, doc: doc.serialize() });
+  } catch (err) { bridge.ack(rid, { ok: false, error: String(err.message) }); }
+}
+
 async function handleListFiles(rid) {
   try {
     if (!fileState.dir) { bridge.ack(rid, { ok: false, error: 'no workspace open' }); return; }
@@ -810,7 +1663,8 @@ async function handleWriteFile(rid, p) {
   const before = await lw().fileStats(p.path);
   const r = await lw().writeFile(p.path, String(p.content ?? ''));
   if (!r?.ok) { bridge.ack(rid, { ok: false, error: r.error }); return; }
-  if (fileState.open === r.value) { await openFile(r.value); } else scheduleTreeRefresh();
+  if (tabs.has(r.value)) { await flushTab(r.value); const t = tabs.get(r.value); const rd = await lw().readFile(r.value); if (rd?.ok) { t.text = rd.value; t.dirty = false; if (activeTab === r.value) renderEditor(); renderTabs(); } }
+  else scheduleTreeRefresh();
   log(`${before?.ok && before.value ? 'AI 修改' : 'AI 新建'} ${r.value}`, 'ai');
   bridge.ack(rid, { ok: true, path: r.value, created: !(before?.ok && before.value) });
 }
@@ -840,8 +1694,6 @@ function refreshPending() {
   const cnt = document.getElementById('pending-count');
   cnt.textContent = ids.length;
   document.getElementById('btn-pending').classList.toggle('empty', ids.length === 0);
-  const overlay = document.getElementById('ai-overlay');
-  overlay.classList.toggle('hidden', ids.length === 0);
   rebuildViews();
   renderTree();
   if (state.selected && doc.entities.has(state.selected)) renderInspector();
@@ -853,8 +1705,9 @@ document.querySelectorAll('#mode-seg button').forEach((b) => {
   b.addEventListener('click', () => {
     state.mode = b.dataset.mode;
     document.querySelectorAll('#mode-seg button').forEach((x) => x.classList.toggle('active', x === b));
-    grid.visible = axes.visible = selBox.visible = state.mode === 'edit' && !!state.selected;
-    if (state.mode === 'preview') { grid.visible = false; axes.visible = false; selBox.visible = false; }
+    grid.visible = axes.visible = state.mode === 'edit' && !!state.selected;
+    if (state.mode === 'preview') { grid.visible = false; axes.visible = false; selBox.visible = false; selBoxOverlay.visible = false; liveGizmo.visible = false; }
+    else select(state.selected);
   });
 });
 
@@ -875,16 +1728,17 @@ document.querySelectorAll('#gizmo-seg button').forEach((b) => {
   });
 });
 
-document.getElementById('btn-undo').onclick = () => { const u = doc.undoLast(); if (u) { rebuildViews(); renderTree(); select(state.selected); pushCode(); } };
-document.getElementById('btn-redo').onclick = () => { const u = doc.redoLast(); if (u) { rebuildViews(); renderTree(); select(state.selected); pushCode(); } };
-document.getElementById('btn-play').onclick = () => { state.mode = state.mode === 'preview' ? 'edit' : 'preview'; log(state.mode === 'preview' ? '预览模式' : '编辑模式'); };
+document.querySelectorAll('.view-tab').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view)));
+
+document.getElementById('btn-undo').onclick = () => { const u = doc.undoLast(); if (u) { rebuildViews(); renderTree(); select(state.selected); } };
+document.getElementById('btn-redo').onclick = () => { const u = doc.redoLast(); if (u) { rebuildViews(); renderTree(); select(state.selected); } };
 
 document.getElementById('btn-add-entity').onclick = () => {
   doc.beginAction('addEntity');
   const e = doc.addEntity({ name: 'Entity', layer: state.vp === '2d' ? 'ui' : 'world' });
   doc.addComponent(e.id, 'MeshRenderer', { mesh: 'box' });
   doc.endAction();
-  rebuildViews(); renderTree(); select(e.id); pushCode();
+  rebuildViews(); renderTree(); select(e.id);
   log(`添加实体 ${e.id}`, 'ok');
 };
 
@@ -894,7 +1748,7 @@ document.getElementById('btn-add-comp').onclick = () => {
   const type = e.layer === 'ui' ? 'Text' : 'Light';
   try {
     doc.addComponent(state.selected, type);
-    renderInspector(); rebuildViews(); pushCode();
+    renderInspector(); rebuildViews();
     log(`添加组件 ${type}`, 'ok');
   } catch (err) { log(err.message, 'err'); }
 };
@@ -910,10 +1764,6 @@ document.getElementById('btn-export').onclick = async () => {
   // Save the scene document into the working directory next to the code.
   const r = await lw().saveDoc('scene.loomweave.json', doc.serialize());
   if (r?.ok) toast('已保存 ' + r.value); else toast('保存失败: ' + (r?.error || ''));
-  document.querySelector('[data-tab="code"]').click();
-  fileState.open = null;
-  document.getElementById('code-view').dataset.editing = '';
-  pushCode();
   log(r?.ok ? `场景已保存 ${r.value}` : `场景保存失败 ${r?.error || ''}`, r?.ok ? 'ok' : 'err');
 };
 
@@ -921,41 +1771,40 @@ document.getElementById('layer-world').onchange = (e) => { state.layerVisible.wo
 document.getElementById('layer-ui').onchange = (e) => { state.layerVisible.ui = e.target.checked; rebuildViews(); };
 
 document.getElementById('btn-new-file').onclick = () => newFile();
-document.getElementById('btn-new-dir').onclick = async () => {
-  if (!fileState.dir) return toast('先打开一个工作目录');
-  const name = prompt('新文件夹路径 (相对工作目录)', 'scripts');
-  if (!name) return;
-  const r = await lw().createDir(name.trim().replace(/^\/+/, ''));
-  if (!r?.ok) { toast('新建失败: ' + r.error); return; }
-  fileState.expanded.add(name.trim().replace(/^\/+/, ''));
-  await renderFiles();
-  log(`新建文件夹 ${r.value}`, 'ok');
-};
+document.getElementById('btn-new-dir').onclick = () => newDir();
+document.getElementById('btn-collapse-files').onclick = () => { fileState.expanded = new Set(['']); renderFiles(); };
 
-document.querySelectorAll('.tabs button').forEach((b) => {
+document.querySelectorAll('#console .tabs button').forEach((b) => {
   b.addEventListener('click', () => {
-    document.querySelectorAll('.tabs button').forEach((x) => x.classList.toggle('active', x === b));
-    for (const id of ['console-body', 'assets-body', 'code-body']) {
-      document.getElementById(id).classList.toggle('hidden', id !== `${b.dataset.tab}-body`);
-    }
+    document.querySelectorAll('#console .tabs button').forEach((x) => x.classList.toggle('active', x === b));
+    for (const id of ['console-body', 'problems-body']) document.getElementById(id).classList.toggle('hidden', id !== `${b.dataset.tab}-body`);
+    document.getElementById('console').classList.remove('collapsed');
   });
 });
-
+document.getElementById('btn-clear-log').onclick = () => { document.getElementById('log-list').innerHTML = ''; document.getElementById('problem-list').innerHTML = ''; };
 document.getElementById('btn-collapse').onclick = (e) => {
-  const app = document.getElementById('app');
-  const collapsed = app.dataset.collapsed === '1';
-  app.dataset.collapsed = collapsed ? '0' : '1';
-  app.style.gridTemplateRows = collapsed ? '40px 1fr 180px' : '40px 1fr 32px';
-  e.target.textContent = collapsed ? '收起' : '展开';
+  const c = document.getElementById('console');
+  const collapsed = c.classList.toggle('collapsed');
+  e.target.textContent = collapsed ? '展开' : '收起';
+  schedulePreviewLayout();
 };
 
-// ---- keyboard shortcuts (W/E/R/T, F, Shift+F, Delete) ------------------------------------------
+// ---- keyboard shortcuts (W/E/R/T, F, Shift+F, Delete, F1/F2/F5) --------------------------
 
 window.addEventListener('keydown', (e) => {
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
-  const map = { w: 'translate', e: 'rotate', r: 'scale', t: 'rect' };
+  const inEditor = e.target.tagName === 'TEXTAREA' || e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT';
   const k = e.key.toLowerCase();
-  if (map[k]) document.querySelector(`#gizmo-seg [data-gizmo="${map[k]}"]`).click();
+  const mod = e.ctrlKey || e.metaKey;
+  if ((mod && k === 'k')) { e.preventDefault(); document.getElementById('ai-copilot-entry').click(); return; }
+  if (e.key === 'F1') { e.preventDefault(); setView('viewport'); return; }
+  if (e.key === 'F2') { e.preventDefault(); setView('code'); return; }
+  if (e.key === 'F5') { e.preventDefault(); document.getElementById('btn-preview-browser').click(); return; }
+  if (e.key === 'F2' && !inEditor && selectedFilePath) { renameFile(selectedFilePath); return; }
+  if (mod && k === 's') { if (inEditor) return; e.preventDefault(); saveActiveTab(); return; }
+  if (mod && k === 'w') { e.preventDefault(); if (activeTab) closeTab(activeTab); return; }
+  if (inEditor) return;
+  const map = { w: 'translate', e: 'rotate', r: 'scale', t: 'rect' };
+  if (map[k] && !mod) document.querySelector(`#gizmo-seg [data-gizmo="${map[k]}"]`).click();
   if (k === 'f' && state.selected) {
     const o = viewObjects.get(state.selected);
     if (o) {
@@ -963,22 +1812,23 @@ window.addEventListener('keydown', (e) => {
       const c = box.getCenter(new THREE.Vector3());
       cam.target.copy(c);
       if (e.shiftKey) { cam.target.set(0, 1, 0); cam.dist = 11; cam.theta = Math.PI / 4; cam.phi = Math.PI / 3.2; }
-      applyCam();
+      applyCam(); updateZoomLabel();
     }
   }
-  if ((e.key === 'Delete' || e.key === 'Backspace') && state.selected) {
+  if ((e.key === 'Delete' || e.key === 'Backspace') && state.selected && !selectedFilePath) {
     doc.removeEntity(state.selected);
     select(null);
-    rebuildViews(); renderTree(); pushCode();
+    rebuildViews(); renderTree();
   }
-  if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); document.getElementById('btn-undo').click(); }
-  if ((e.ctrlKey || e.metaKey) && k === 'y') { e.preventDefault(); document.getElementById('btn-redo').click(); }
+  if (mod && k === 'z') { e.preventDefault(); document.getElementById('btn-undo').click(); }
+  if (mod && k === 'y') { e.preventDefault(); document.getElementById('btn-redo').click(); }
 });
 
 // ---- resize + loop ---------------------------------------------------------------------------
 
 function resize() {
   const r = canvas.parentElement.getBoundingClientRect();
+  if (r.width === 0 || r.height === 0) return;
   renderer.setSize(r.width, r.height, false);
   persp.aspect = r.width / r.height;
   persp.updateProjectionMatrix();
@@ -986,13 +1836,16 @@ function resize() {
   ortho.left = -5 * a; ortho.right = 5 * a; ortho.top = 5; ortho.bottom = -5;
   ortho.updateProjectionMatrix();
 }
-new ResizeObserver(resize).observe(canvas.parentElement);
+new ResizeObserver(() => { resize(); schedulePreviewLayout(); }).observe(canvas.parentElement);
 resize();
+updateZoomLabel();
 
 let frames = 0, lastFps = performance.now();
 function loop() {
   requestAnimationFrame(loop);
-  renderer.render(scene, camera);
+  const projectOnScreen = !document.getElementById('preview-host').classList.contains('hidden');
+  if (state.view === 'viewport' && !projectOnScreen) renderer.render(scene, camera);
+  if (projectOnScreen) drawOverlay();
   frames++;
   const now = performance.now();
   if (now - lastFps > 1000) {
@@ -1015,39 +1868,46 @@ doc.setTransform(hero.id, 'position', [0, 1, 0]);
 
 rebuildViews();
 renderTree();
-wireCodeEditing();
-pushCode();
+wireEditor();
+renderTabs();
+renderEditor();
 loop();
 log('LoomWeave 已启动', 'ok');
 initWorkspace();
+initProjectHome();
 bridge.connect();
 
 // Self-test hook: `index.html?selftest=1` runs a functional check and prints a
-// machine-readable line to the console. Electron main captures it via
-// ELECTRON_ENABLE_LOGGING; used by scripts/verify.mjs.
+// machine-readable line to the console. Electron main captures it and exits
+// with the verdict (scripts/verify.mjs / .tmp/selftest.cjs).
 if (new URLSearchParams(location.search).has('selftest')) {
   setTimeout(async () => {
+    const r = { ok: true, checks: {} };
     try {
-      const r = { ok: true, checks: {} };
+      const sleep = (ms) => new Promise((x) => setTimeout(x, ms));
       r.checks.threeLoaded = typeof THREE !== 'undefined';
-      r.checks.webglRenderer = typeof THREE.WebGLRenderer === 'function';
       r.checks.revision = THREE.REVISION;
-      r.checks.canvas = [canvas.width, canvas.height];
       r.checks.entities = doc.entities.size;
       r.checks.treeItems = document.querySelectorAll('#tree .tree-item').length;
       r.checks.viewObjects = viewObjects.size;
       r.checks.fps = document.getElementById('hud-fps').textContent;
 
-      // Functional: add entity via toolbar, verify it lands in tree + viewport.
+      // Layout (Ardot): 44px top bar; explorer left, viewport middle, hierarchy above inspector right; console under the viewport.
+      const rect = (id) => document.getElementById(id).getBoundingClientRect();
+      const top = rect('topbar'), files = rect('files'), vp = rect('viewport-wrap'), hier = rect('hierarchy'), insp = rect('inspector'), con = rect('console'), tbar = rect('tabbar');
+      r.checks.layoutTopBar44 = Math.round(top.height) === 44;
+      r.checks.layoutExplorerLeft = files.right <= vp.left + 1 && Math.abs(files.bottom - innerHeight) <= 1;
+      r.checks.layoutHierarchyAboveInspector = hier.bottom <= insp.top + 1 && hier.left === insp.left && insp.left >= vp.right - 1;
+      r.checks.layoutConsoleUnderViewport = con.top >= vp.bottom - 1 && con.bottom <= innerHeight + 1 && Math.abs(con.left - vp.left) <= 1;
+      r.checks.layoutTabbarAboveViewport = tbar.bottom <= vp.top + 1;
+      r.checks.noDuplicateIds = (() => { const seen = new Set(); for (const el of document.querySelectorAll('[id]')) { if (seen.has(el.id)) return false; seen.add(el.id); } return true; })();
+
+      // Functional: add entity via toolbar, verify it lands in tree + viewport, undo, redo.
       const before = doc.entities.size;
       document.getElementById('btn-add-entity').click();
       r.checks.addEntityWorks = doc.entities.size === before + 1 && viewObjects.size === doc.entities.size - countUi();
-
-      // Functional: undo removes it.
       document.getElementById('btn-undo').click();
       r.checks.undoWorks = doc.entities.size === before;
-
-      // Functional: redo restores it.
       document.getElementById('btn-redo').click();
       r.checks.redoWorks = doc.entities.size === before + 1;
 
@@ -1076,41 +1936,26 @@ if (new URLSearchParams(location.search).has('selftest')) {
       r.checks.aiSuggestionRejectable = hc.suggestions === undefined && !doc.pendingIds().includes(h.id);
       select(first);
 
-      // Functional: code export contains a Mesh.
-      r.checks.codeExportWorks = /new THREE\.Mesh/.test(exportSceneJs());
-
-      // Functional: mode/vp toggles.
+      // Functional: mode/vp toggles + layer visibility + hotkey.
       document.querySelector('#vp-seg [data-vp="2d"]').click();
       r.checks.vp2dWorks = state.vp === '2d' && camera === ortho;
       document.querySelector('#vp-seg [data-vp="3d"]').click();
       document.querySelector('#mode-seg [data-mode="preview"]').click();
       r.checks.previewModeWorks = state.mode === 'preview' && grid.visible === false;
       document.querySelector('#mode-seg [data-mode="edit"]').click();
-
-      // Functional: layer visibility toggle.
       document.getElementById('layer-world').dispatchEvent(new Event('change'));
       r.checks.layerToggleWorks = state.layerVisible.world === document.getElementById('layer-world').checked;
-
-      // Functional: keyboard shortcut switches gizmo.
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'e' }));
       r.checks.hotkeyWorks = state.gizmo === 'rotate';
 
-      // Functional: layout - hierarchy sits in the right column above the
-      // inspector; file explorer is the left column.
-      const hier = document.getElementById('hierarchy').getBoundingClientRect();
-      const insp = document.getElementById('inspector').getBoundingClientRect();
-      const files = document.getElementById('files').getBoundingClientRect();
-      const vp = document.getElementById('viewport-wrap').getBoundingClientRect();
-      r.checks.layoutHierarchyAboveInspector = hier.bottom <= insp.top + 1 && hier.left === insp.left;
-      r.checks.layoutFilesLeftOfViewport = files.right <= vp.left + 1;
-
       // Functional: the working directory is a real folder on disk; the tree
-      // lists it, files open/edit/save through IPC, and create/delete/rename
-      // touch real paths (verified by reading back through the same IPC).
+      // lists it, files open/edit/save through IPC as tabs, create/rename/
+      // delete touch real paths, and path escape is refused.
       r.checks.workspaceIsRealDir = typeof fileState.dir === 'string' && fileState.dir.length > 2;
-      r.checks.projectNameShowsDir = document.getElementById('project-name').textContent === shortDir(fileState.dir);
+      r.checks.projectNameShowsDir = document.getElementById('project-name').textContent === fileState.dir;
       await renderFiles();
       r.checks.fileExplorerRenders = document.querySelectorAll('#file-tree .file-item').length >= 1;
+      r.checks.fileExplorerIcons = document.querySelectorAll('#file-tree .ficon svg').length >= 1;
       const tdir = await lw().createDir('.selftest');
       const tfile = await lw().createFile('.selftest/probe.js');
       r.checks.fsCreateWorks = !!(tdir?.ok && tfile?.ok);
@@ -1118,22 +1963,78 @@ if (new URLSearchParams(location.search).has('selftest')) {
       const rd = await lw().readFile('.selftest/probe.js');
       r.checks.fsWriteReadRoundtrip = !!(w?.ok && rd?.ok && rd.value.includes('probe = 1'));
       await openFile('.selftest/probe.js');
-      const cv = document.getElementById('code-view');
-      r.checks.fileOpenWorks = cv.dataset.editing === '.selftest/probe.js' && cv.textContent.includes('probe = 1');
-      cv.textContent = 'export const probe = 2;\n';
-      await saveOpenFile(cv);
+      const ta = codeEl();
+      r.checks.fileOpensAsTab = activeTab === '.selftest/probe.js' && tabs.size === 1 && ta.value.includes('probe = 1') && state.view === 'code' && document.querySelector('#editor-tabs .editor-tab.active') !== null;
+      r.checks.codeViewSwitches = document.getElementById('editor-panel').classList.contains('hidden') === false && document.getElementById('viewport-panel').classList.contains('hidden');
+      ta.value = 'export const probe = 2;\n';
+      ta.dispatchEvent(new Event('input'));
+      r.checks.tabDirtyMarked = tabs.get('.selftest/probe.js').dirty === true && document.querySelector('#editor-tabs .dirty-dot') !== null;
+      await saveActiveTab();
       const rd2 = await lw().readFile('.selftest/probe.js');
-      r.checks.fileSaveWritesDisk = !!(rd2?.ok && rd2.value.includes('probe = 2'));
+      r.checks.tabSaveWritesDisk = !!(rd2?.ok && rd2.value.includes('probe = 2')) && tabs.get('.selftest/probe.js').dirty === false;
+      await openFile('.selftest/probe.js');
+      await closeTab('.selftest/probe.js');
+      r.checks.tabClosesAndReturnsToViewport = tabs.size === 0 && activeTab === null && state.view === 'viewport';
       const rn = await lw().renameFile('.selftest/probe.js', '.selftest/probe2.js');
       r.checks.fsRenameWorks = !!(rn?.ok && rn.value === '.selftest/probe2.js');
+      const cp = await lw().copyFile('.selftest/probe2.js', '.selftest/probe3.js');
       const dl = await lw().deleteFile('.selftest');
       r.checks.fsDeleteWorks = !!dl?.ok;
       const gone = await lw().readFile('.selftest/probe2.js');
       r.checks.fsDeleteVerified = !gone?.ok;
       const esc = await lw().readFile('../outside.txt');
       r.checks.pathEscapeBlocked = !esc?.ok && /escape/i.test(esc.error || '');
-      fileState.open = null; cv.dataset.editing = '';
+      r.checks.fsCopyWorks = !!cp?.ok;
       await renderFiles();
+
+      // Functional: scenes are discovered from the import graph and the
+      // project home lists them with a 3d/2d mode.
+      const sc = await lw().projectScenes();
+      const list = sc?.ok ? sc.value.scenes : [];
+      r.checks.scenesDiscovered = list.length >= 1 && Array.isArray(list[0].files) && list[0].files.length >= 1;
+      r.checks.sceneModeDetected = list[0]?.mode === '3d';
+      r.checks.sceneGroupsImports = list[0]?.files.includes('src/main.js');
+      r.checks.projectHomeListsScenes = document.querySelectorAll('#ph-scenes .ph-scene').length === list.length && !document.getElementById('project-home').classList.contains('hidden');
+      // Open the discovered scene: the static server starts and a BrowserView
+      // (separate process) loads it. Mounting needs the real project to call
+      // mountLoomWeave(); the bundled example does.
+      const opened = await openScene(list[0]);
+      r.checks.sceneOpens = opened === true && !!live.origin && /^http:\/\/127\.0\.0\.1:\d+$/.test(live.origin);
+      const entryResp = await fetch(live.origin + '/__entry');
+      r.checks.sceneEntryServed = entryResp.status === 200 && /mount|THREE/.test(await entryResp.text());
+      r.checks.previewHostVisible = !document.getElementById('preview-host').classList.contains('hidden');
+      const t0 = performance.now();
+      while (!live.mounted && performance.now() - t0 < 15000) await sleep(100);
+      const t1 = performance.now();
+      while (!doc.entities.has('ent_live_hero') && performance.now() - t1 < 8000) await sleep(100);
+      r.checks.previewEventLog = previewEvents.join(',');
+      r.checks.projectMounted = live.mounted === true && live.handle?.hasScene === true && live.handle?.hasObjects === true;
+      r.checks.liveObjectsMirrored = doc.entities.has('ent_live_hero') && doc.entities.has('ent_live_floor') && doc.entities.has('ent_live_ring');
+      r.checks.liveError = live.error || '';
+      r.checks.liveOverlayReady = overlayVisible() && !!liveCam && overlayCanvas.style.display !== 'none' && octx !== null;
+      const heroE = doc.entities.get('ent_live_hero');
+      r.checks.liveTransformRead = !!heroE && heroE.transform.position[0] === 0 && heroE.transform.position[1] === 1;
+      if (!heroE) throw new Error('live mirror incomplete: ' + (live.error || 'no error, entities=' + [...doc.entities.keys()].join(',')));
+      select('ent_live_hero');
+      await sleep(150);
+      r.checks.liveGizmoShows = liveGizmo.visible === true && selBoxOverlay.visible === true && liveGizmo.position.y === 1;
+      const hitSel = await pickLive(0, 0);
+      const eidFromHit = hitSel ? 'ent_live_' + String(hitSel).replace(/[^a-z0-9_]+/gi, '_').toLowerCase() : null;
+      r.checks.liveClickSelects = !!hitSel && doc.entities.has(eidFromHit);
+      const posBefore = [...doc.entities.get('ent_live_hero').transform.position];
+      beginLiveDrag('ent_live_hero', 0, 0, 'free');
+      moveLiveDrag(0.2, 0);
+      endLiveDrag();
+      const posAfter = [...doc.entities.get('ent_live_hero').transform.position];
+      r.checks.liveDragMoves = posAfter.some((v, i) => Math.abs(v - posBefore[i]) > 1e-6);
+      const wrote = await writeLiveTransform('ent_live_hero', 'position', [1.5, 1, 0]);
+      const back = await liveExec('read', 'hero');
+      r.checks.liveWriteThrough = wrote === true && Array.isArray(back?.position) && Math.abs(back.position[0] - 1.5) < 1e-6;
+      const camWrote = await liveExec('setCamera', [8, 6, 8], [0, 1, 0]);
+      const camBack = await liveExec('camera');
+      r.checks.liveCameraWrites = camWrote === true && Array.isArray(camBack?.position) && Math.abs(camBack.position[0] - 8) < 1e-6;
+      await stopPreview();
+      r.checks.previewStops = live.mounted === false && document.getElementById('preview-host').classList.contains('hidden');
 
       // Functional: scene document persists into the working directory.
       const sd = await lw().saveDoc('scene.loomweave.json', doc.serialize());
@@ -1146,10 +2047,10 @@ if (new URLSearchParams(location.search).has('selftest')) {
       r.checks.themeIsNeutralBlack = Math.max(r_, g_, b_) <= 0x12 && Math.abs(r_ - b_) <= 2;
       r.checks.themeAccent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
 
-      r.ok = Object.entries(r.checks).every(([k, v]) => ['fps', 'themeAccent', 'canvas'].includes(k) ? true : (typeof v === 'boolean' ? v : true));
+      r.ok = Object.entries(r.checks).every(([k, v]) => ['fps', 'themeAccent', 'canvas', 'revision', 'previewEventLog', 'liveError'].includes(k) ? true : (typeof v === 'boolean' ? v : true));
       console.log('SELFTEST ' + JSON.stringify(r));
     } catch (err) {
-      console.log('SELFTEST ' + JSON.stringify({ ok: false, error: String(err && err.stack || err) }));
+      console.log('SELFTEST ' + JSON.stringify({ ok: false, error: String(err && err.stack || err), checks: r.checks }));
     }
   }, 1500);
 }

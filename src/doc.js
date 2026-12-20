@@ -52,8 +52,9 @@ export class SceneDocument {
   subscribe(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
   _emit(evt) { this.revision++; for (const fn of this.listeners) fn(evt, this); }
 
-  addEntity({ name = 'Entity', layer = 'world', parent = null, pending = false } = {}) {
-    const id = newEntityId();
+  addEntity({ name = 'Entity', layer = 'world', parent = null, pending = false, id: explicitId = null } = {}) {
+    // An explicit id lets the editor mirror a live project object 1:1.
+    const id = explicitId && !this.entities.has(explicitId) ? explicitId : newEntityId();
     const entity = {
       id, name, layer, parent, children: [], components: new Map(), pending,
       transform: { position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] }

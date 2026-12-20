@@ -19,4 +19,17 @@ for (const dir of ['electron', 'mcp', 'src', 'public', 'examples']) {
   console.log('synced', dir);
 }
 cpSync(root + 'package.json', app + '/package.json');
+// The live preview serves the ES module build of three to linked projects.
+// The portable app has no node_modules, so ship the two files it needs.
+const threeSrc = root + 'node_modules/three';
+if (existsSync(threeSrc)) {
+  const dst = app + '/vendor-three/node_modules/three';
+  rmSync(dst, { recursive: true, force: true });
+  mkdirSync(dst + '/build', { recursive: true });
+  cpSync(threeSrc + '/build/three.module.js', dst + '/build/three.module.js');
+  cpSync(threeSrc + '/build/three.core.js', dst + '/build/three.core.js');
+  if (existsSync(threeSrc + '/examples/jsm')) cpSync(threeSrc + '/examples/jsm', dst + '/examples/jsm', { recursive: true });
+  if (existsSync(threeSrc + '/package.json')) cpSync(threeSrc + '/package.json', dst + '/package.json');
+  console.log('synced vendor-three');
+}
 console.log('portable app synced');

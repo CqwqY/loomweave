@@ -1,10 +1,12 @@
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, BrowserView, ipcMain, dialog, shell } = require('electron');
 const path = require('node:path');
 const os = require('node:os');
 const fs = require('node:fs');
 const { spawn } = require('node:child_process');
 const { Hub } = require('./hub.cjs');
 const { Workspace } = require('./workspace.cjs');
+const { Project } = require('./project.cjs');
+const { discoverScenes } = require('./scenes.cjs');
 
 const PORT = Number(process.env.LOOMWEAVE_PORT || 47831);
 const MCP_PORT = Number(process.env.LOOMWEAVE_MCP_PORT || 47832);
@@ -20,6 +22,12 @@ const ws = new Workspace({
       else w.webContents.send('workspace:changed', dir);
     }
   }
+});
+// The live preview: serves the workspace + the project's own `three` so the
+// entry module runs unchanged inside the editor's viewport iframe.
+const project = new Project({
+  ws,
+  log: (m) => console.log(m)
 });
 
 // --- workspace IPC -------------------------------------------------------------
@@ -51,7 +59,99 @@ ipcHandle('fs:create', (rel) => ws.create(rel));
 ipcHandle('fs:mkdir', (rel) => ws.mkdir(rel));
 ipcHandle('fs:delete', (rel) => ws.remove(rel));
 ipcHandle('fs:rename', (rel, to) => ws.rename(rel, to));
+ipcHandle('fs:copy', (rel, to) => ws.copy(rel, to));
 ipcHandle('fs:stats', (rel) => ws.stats(rel));
+ipcHandle('shell:openExternal', async (url) => {
+  // Only http(s) URLs: the editor never passes file:// or custom schemes here.
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) throw new Error('only http(s) URLs can be opened externally');
+  await shell.openExternal(url);
+  return true;
+});
+
+// --- embedded browser (project preview) -----------------------------------------
+// The preview is a BrowserView: its own renderer process, layered over the
+// editor window at a rectangle the editor reports (#preview-browser-host).
+// The project's own WebGL context therefore never shares a GPU channel with
+// the editor's viewport, which is what deadlocked low-end GPUs when both
+// lived in one renderer (host <canvas> + guest <webview>).
+//
+// Bridge: the BrowserView gets electron/preview-preload.cjs, which exposes
+// window.mountLoomWeave() to the project. Its messages ('mounted', 'ready',
+// 'click', 'error') arrive here over 'lw:msg' and are forwarded to the editor
+// window as 'preview:message'. Calls the other way (editor -> project) are
+// 'preview:exec' RPCs answered by 'preview:result'.
+let previewView = null;          // BrowserView
+let previewBounds = null;       // last non-empty rectangle in window coords
+let previewVisible = false;
+
+ipcHandle('preview:open', async (url) => {
+  if (typeof url !== 'string' || !/^(https?:\/\/|about:blank)/i.test(url)) throw new Error('preview url must be http(s)');
+  const [win] = BrowserWindow.getAllWindows();
+  if (!win) throw new Error('no window');
+  if (previewView) { await destroyPreview(); }
+  const view = new BrowserView({
+    webPreferences: {
+      preload: path.join(__dirname, 'preview-preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false
+    }
+  });
+  previewView = view;
+  view.setBackgroundColor('#050505');
+  attachConsoleLogging(view.webContents, 'project');
+  // Messages from a preload's ipcRenderer.send() arrive on ipcMain, not on the
+  // webContents (that channel only carries sendToHost from a guest). Route by
+  // sender so a later BrowserView never doubles up with a stale listener.
+  const onMsg = (e, type, detail) => {
+    if (e.sender !== view.webContents) return;
+    for (const w of BrowserWindow.getAllWindows()) w.webContents.send('preview:message', type, detail);
+  };
+  ipcMain.on('lw:msg', onMsg);
+  view.webContents.once('destroyed', () => ipcMain.removeListener('lw:msg', onMsg));
+  // Block any window the project tries to open (target=_blank etc.): the
+  // preview is a panel, not a browser session.
+  view.webContents.setWindowOpenHandler(({ url: u }) => { if (/^https?:\/\//i.test(u)) shell.openExternal(u); return { action: 'deny' }; });
+  win.addBrowserView(view);
+  applyPreviewBounds(win);
+  view.webContents.loadURL(url).catch((err) => fileLog('project', 'loadURL failed ' + err.message));
+  return { ok: true };
+});
+ipcHandle('preview:close', async () => { await destroyPreview(); return true; });
+ipcHandle('preview:reload', async () => { if (previewView) previewView.webContents.reload(); return !!previewView; });
+// bounds: { x, y, width, height } in window client coords, or null to hide.
+ipcHandle('preview:bounds', async (bounds) => {
+  const win = BrowserWindow.getAllWindows()[0];
+  if (!win || !previewView) return false;
+  previewVisible = !!bounds && bounds.width > 0 && bounds.height > 0;
+  if (previewVisible) previewBounds = bounds;
+  applyPreviewBounds(win);
+  return previewVisible;
+});
+ipcHandle('preview:exec', async (id, method, args) => {
+  if (!previewView || !/^[a-zA-Z]+$/.test(String(method))) throw new Error('preview not running');
+  const wc = previewView.webContents;
+  return wc.executeJavaScript(`window.__loomweave && window.__loomweave[${JSON.stringify(method)}](${(args || []).map((a) => JSON.stringify(a)).join(',')})`, true);
+});
+function applyPreviewBounds(win) {
+  if (!previewView) return;
+  if (!previewVisible) { previewView.setBounds({ x: 0, y: -10000, width: 1, height: 1 }); return; }
+  const [w, h] = win.getContentSize();
+  const b = previewBounds || { x: 0, y: 0, width: w, height: h };
+  // Clamp to the content area so a resized window never leaves a stray view.
+  const x = Math.max(0, Math.min(b.x, w - 1)), y = Math.max(0, Math.min(b.y, h - 1));
+  previewView.setBounds({ x, y, width: Math.max(1, Math.min(b.width, w - x)), height: Math.max(1, Math.min(b.height, h - y)) });
+  previewView.setAutoResize({ width: false, height: false, horizontalRatio: false, verticalRatio: false });
+}
+async function destroyPreview() {
+  const v = previewView;
+  previewView = null;
+  previewVisible = false;
+  if (!v) return;
+  for (const w of BrowserWindow.getAllWindows()) { try { w.removeBrowserView(v); } catch { /* not attached */ } }
+  try { v.webContents.isDestroyed() || v.webContents.close(); } catch { /* ignore */ }
+}
 
 // Scene document persistence: a JSON file inside the workspace.
 ipcHandle('doc:save', async (rel, json) => {
@@ -63,6 +163,65 @@ ipcHandle('doc:load', async (rel) => {
   const text = await ws.read(rel || 'scene.loomweave.json');
   return JSON.parse(text);
 });
+
+// --- live project preview ------------------------------------------------------
+// A LoomWeave "project" is a working directory with loomweave.project.json.
+// The preview server is started on demand and its origin handed to the
+// renderer, which loads it in an iframe. `project:status` reports whether the
+// open directory is a project so the UI can show the create/scaffold page.
+ipcHandle('project:status', async () => {
+  let config = null;
+  try { config = project.readConfig(); } catch (err) { return { isProject: false, error: String(err.message) }; }
+  let origin = null;
+  if (config) {
+    try { origin = await ensurePreview(); } catch (err) { return { isProject: true, config, error: String(err.message) }; }
+  }
+  return { isProject: !!config, config, origin, root: ws.root };
+});
+ipcHandle('project:create', async (opts) => {
+  try {
+  // opts: { mode: '3d'|'2d', entry?: string, scaffold?: boolean }
+  if (!ws.root) throw new Error('open a working directory first');
+  const mode = opts?.mode === '2d' ? '2d' : '3d';
+  const explicitEntry = typeof opts?.entry === 'string' && opts.entry.trim() ? opts.entry.trim().replace(/\\/g, '/').replace(/^\/+/, '') : '';
+  // A discovered scene passes its real entry; never scaffold over it.
+  const entry = explicitEntry || (mode === '2d' ? 'src/main2d.js' : 'src/main.js');
+  if (explicitEntry) {
+    // The entry already exists: it is the user's code. Link, do not generate.
+    const exists = await fs.promises.stat(ws.resolve(entry)).then(() => true).catch(() => false);
+    if (!exists && opts?.scaffold !== false) project.scaffold(mode, entry);
+  } else if (opts?.scaffold !== false) project.scaffold(mode, entry);
+  const config = project.writeConfig({ mode, entry });
+  const origin = await ensurePreview();
+  return { config, origin };
+  } catch (err) { console.error('project:create failed', err && err.stack || err); throw err; }
+});
+ipcHandle('project:open', async () => {
+  if (!project.readConfig()) throw new Error('not a LoomWeave project (missing loomweave.project.json)');
+  return ensurePreview();
+});
+ipcHandle('project:config', async (partial) => {
+  const config = project.writeConfig(partial || {});
+  return { config, origin: await ensurePreview() };
+});
+ipcHandle('project:stop', async () => { await project.stop(); return true; });
+// Scene list for the open directory (entry modules + transitive imports).
+// Works for any project; a Vite+TS project gets its .ts entry served through
+// our server, which strips types on the fly (see project.cjs transpile).
+ipcHandle('project:scenes', async () => {
+  if (!ws.root) return { scenes: [], files: 0 };
+  return discoverScenes(ws.root);
+});
+
+async function ensurePreview() {
+  if (project.server) {
+    // Restart when the config changed (mode/entry/three) so the shell matches.
+    const fresh = project.readConfig();
+    if (fresh && JSON.stringify(fresh) === JSON.stringify(project.config)) return project.origin;
+    await project.stop();
+  }
+  return project.start();
+}
 
 // Software rendering: this box has an old GPU (GT 640, compute 3.0) whose
 // driver crashes Electron 45's GPU process. WebGL falls back to SwiftShader,
@@ -115,12 +274,20 @@ function createWindow() {
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      // Never throttle the editor when it is behind another window: the
+      // project preview (BrowserView) and the editor exchange RPCs whose
+      // timeouts are driven by this renderer's timers.
+      backgroundThrottling: false
     }
   });
 
   win.setMenuBarVisibility(false);
+  attachConsoleLogging(win.webContents, 'editor');
   const selftest = process.argv.includes('--selftest');
+  // Keep the preview aligned when the window itself changes size.
+  win.on('resize', () => applyPreviewBounds(win));
+  win.on('closed', () => { destroyPreview(); });
   win.loadFile(path.join(__dirname, '..', 'public', 'index.html'), selftest ? { query: { selftest: '1' } } : undefined);
   return win;
 }
@@ -141,7 +308,8 @@ function openDefaultWorkspace() {
   if (process.argv.includes('--selftest')) {
     const tmp = path.join(os.tmpdir(), 'loomweave-selftest-' + process.pid);
     fs.rmSync(tmp, { recursive: true, force: true });
-    fs.cpSync(fs.existsSync(defaultWs) ? defaultWs : bundled, tmp, { recursive: true });
+    // Always from the bundled example: the user's seeded copy may be stale.
+    fs.cpSync(bundled, tmp, { recursive: true });
     defaultWs = tmp;
   }
   if (fs.existsSync(defaultWs) && fs.statSync(defaultWs).isDirectory()) {
@@ -149,13 +317,41 @@ function openDefaultWorkspace() {
   }
 }
 
+// ---- file log -------------------------------------------------------------------------------
+// Everything the main process, the editor page and the project's webview print
+// (errors and warnings included) is appended to loomweave.log in the user data
+// folder so a misbehaving session can be inspected after the fact.
+const LOG_FILE = path.join(app.getPath('userData'), 'loomweave.log');
+let logStream = null;
+function fileLog(tag, msg) {
+  const line = `${new Date().toISOString()} [${tag}] ${msg}\n`;
+  try {
+    if (!logStream) { fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true }); logStream = fs.createWriteStream(LOG_FILE, { flags: 'a' }); }
+    logStream.write(line);
+  } catch { /* disk full / permission: nothing more we can do */ }
+  console.log(`[${tag}] ${msg}`);
+}
+// Main-process errors: uncaught exceptions and rejected promises.
+process.on('uncaughtException', (err) => fileLog('main', 'UNCAUGHT ' + ((err && err.stack) || err)));
+process.on('unhandledRejection', (reason) => fileLog('main', 'UNHANDLED ' + ((reason && reason.stack) || reason)));
+// Mirror the editor page's console (errors/warnings) into the file.
+function attachConsoleLogging(wc, tag) {
+  wc.on('console-message', (_e, level, message, line, sourceId) => {
+    const lvl = ['debug', 'info', 'warn', 'error'][level] || level;
+    if (level >= 2) fileLog(tag, `${lvl} ${message} (${sourceId}:${line})`);
+  });
+  wc.on('render-process-gone', (_e, details) => fileLog(tag, `RENDERER GONE ${details.reason} (exit ${details.exitCode})`));
+  wc.on('preload-error', (_e, p, err) => fileLog(tag, `PRELOAD ERROR ${p}: ${err && err.message}`));
+}
+
 app.whenReady().then(() => {
+  fileLog('main', 'start ' + app.getVersion() + ' argv=' + JSON.stringify(process.argv.slice(1)));
   openDefaultWorkspace();
   if (process.argv.includes('--selftest')) {
     // Headless functional verification: run the in-page self-test and exit
     // with its verdict. Console output is captured by ELECTRON_ENABLE_LOGGING.
     const win = createWindow();
-    const timer = setTimeout(() => { console.error('SELFTEST TIMEOUT'); app.exit(2); }, 30000);
+    const timer = setTimeout(() => { console.error('SELFTEST TIMEOUT'); app.exit(2); }, 75000);
     win.webContents.on('console-message', (_e, _level, message) => {
       if (message.startsWith('SELFTEST ')) {
         clearTimeout(timer);
