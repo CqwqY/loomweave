@@ -84,10 +84,22 @@ class Project {
     await this.stop();
     const cfg = this.readConfig();
     this.config = cfg || this.normalize(DEFAULTS);
+    return this._listen(this.config);
+  }
+
+  // Start with a config chosen by the caller (a discovered scene that is not
+  // persisted as loomweave.project.json). Nothing is written to disk.
+  async startWith(cfg) {
+    await this.stop();
+    this.config = this.normalize(cfg);
+    return this._listen(this.config);
+  }
+
+  async _listen(cfg) {
     const root = this.ws.root;
     if (!root) throw new Error('no workspace open');
-    this.threeDir = this.config.devUrl ? null : this.resolveThreeDir(root);
-    const html = this.shellHtml(this.config);
+    this.threeDir = cfg.devUrl ? null : this.resolveThreeDir(root);
+    const html = this.shellHtml(cfg);
     const server = http.createServer((req, res) => this._onRequest(req, res, html));
     await new Promise((resolve, reject) => {
       server.once('error', reject);
@@ -96,7 +108,7 @@ class Project {
     this.server = server;
     this.port = server.address().port;
     this.origin = `http://127.0.0.1:${this.port}`;
-    this.log(`project server ${this.origin} (${this.config.mode}d, ${this.config.devUrl ? 'dev server ' + this.config.devUrl : 'entry ' + this.config.entry})`);
+    this.log(`project server ${this.origin} (${cfg.mode}d, ${cfg.devUrl ? 'dev server ' + cfg.devUrl : 'entry ' + cfg.entry})`);
     return this.origin;
   }
 

@@ -956,9 +956,15 @@ function showMenu(items, x, y) {
     ctx.appendChild(el);
   }
   ctx.classList.remove('hidden');
+  // Keep the menu inside the window on all four edges (a menu taller than the
+  // window scrolls instead of overflowing).
   const r = ctx.getBoundingClientRect();
-  ctx.style.left = Math.min(x, innerWidth - r.width - 8) + 'px';
-  ctx.style.top = Math.min(y, innerHeight - r.height - 8) + 'px';
+  const left = Math.max(4, Math.min(x, innerWidth - r.width - 4));
+  const top = Math.max(4, Math.min(y, innerHeight - r.height - 4));
+  ctx.style.left = left + 'px';
+  ctx.style.top = top + 'px';
+  ctx.style.maxHeight = Math.max(80, innerHeight - 8) + 'px';
+  ctx.style.overflowY = 'auto';
 }
 
 function wireTreeDnd(root) {
@@ -1188,16 +1194,20 @@ function renderProjectHome() {
   }
 }
 
-async function openScene(s, { devUrl } = {}) {
+async function openScene(s, { devUrl, write } = {}) {
   const mode = s?.mode || document.getElementById('ph-mode').value;
   const entry = s?.entry || document.getElementById('ph-entry').value.trim();
-  const r = await lw().projectCreate({ mode, entry, scaffold: !s });
+  // A discovered scene is opened WITHOUT writing loomweave.project.json into
+  // the project: that file is only created when the user explicitly links or
+  // creates a project (the "链接此入口" / "新建" cards). Opening a repository
+  // must never leave files behind in it.
+  const r = await lw().projectCreate({ mode, entry, scaffold: !s, write: write ?? !s, devUrl: devUrl || '' });
   if (!r?.ok) { toast('无法打开场景: ' + r.error); log(`打开场景失败: ${r.error}`, 'err'); live.error = r.error; return false; }
   live.config = r.value.config; live.origin = r.value.origin;
   live.activeScene = s?.id || null; live.error = null; live.mounted = false; live.handle = null;
-  live.devUrl = devUrl || null;
+  live.devUrl = devUrl || r.value.config?.devUrl || null;
   await loadPreview();
-  log(`打开场景 ${s ? s.name : entry} (${mode.toUpperCase()})`, 'ok');
+  log(`打开场景 ${s ? s.name : entry} (${mode.toUpperCase()}${r.value.persisted ? ', 已写入 loomweave.project.json' : ''})`, 'ok');
   renderProjectHome();
   return true;
 }

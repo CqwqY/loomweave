@@ -202,22 +202,6 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 #console.collapsed { flex: 0 0 28px; }
 #console.collapsed .tab-body { display: none; }
 #console .panel-header { flex: 0 0 28px; padding: 2px 8px 2px 10px; }
-/* Context menu (VSCode style). */
-.ctx-menu {
-  position: fixed; z-index: 1000; min-width: 180px; padding: 4px 0;
-  background: var(--bg2); border: 1px solid var(--border); border-radius: 4px;
-  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5); font-size: 12px;
-}
-.ctx-menu.hidden { display: none; }
-.ctx-menu .ctx-item {
-  display: flex; align-items: center; gap: 8px; padding: 5px 12px; cursor: pointer; color: var(--fg);
-}
-.ctx-menu .ctx-item:hover { background: var(--bg4); }
-.ctx-menu .ctx-item.danger { color: var(--err); }
-.ctx-menu .ctx-item.danger:hover { background: rgba(224, 85, 85, 0.15); }
-.ctx-menu .ctx-sep { height: 1px; margin: 4px 0; background: var(--border); }
-.ctx-menu .ctx-key { margin-left: auto; color: var(--dim); font-size: 11px; padding-left: 18px; }
-
 /* ---- file explorer (VSCode style, Ardot rows 24px) ---- */
 .file-tree { flex: 1; overflow: auto; padding: 2px 0 8px; user-select: none; }
 .file-tree .empty { padding: 10px 12px; }
@@ -266,9 +250,9 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 #console .panel-header button { font-size: 11px; padding: 1px 8px; color: var(--muted); }
 #console .panel-header button:hover { color: var(--fg); }
 
-/* Context menu (VSCode style). */
+/* Context menu (VSCode style). Clamped to the window by showMenu(). */
 .ctx-menu {
-  position: fixed; z-index: 1000; min-width: 180px; padding: 4px 0;
+  position: fixed; z-index: 1000; min-width: 180px; max-width: 320px; padding: 4px 0;
   background: var(--bg2); border: 1px solid var(--border); border-radius: 4px;
   box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5); font-size: 12px;
 }

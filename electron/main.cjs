@@ -180,20 +180,31 @@ ipcHandle('project:status', async () => {
 });
 ipcHandle('project:create', async (opts) => {
   try {
-  // opts: { mode: '3d'|'2d', entry?: string, scaffold?: boolean }
-  if (!ws.root) throw new Error('open a working directory first');
+  // opts: { mode: '3d'|'2d', entry?: string, scaffold?: boolean, write?: boolean }
+  // `write:false` = open a discovered scene without touching the project on
+  // disk: the marker file is only written when the user explicitly creates or
+  // links a project. Opening somebody else's repository must never leave a
+  // file behind in it.
+  const write = opts?.write !== false;
   const mode = opts?.mode === '2d' ? '2d' : '3d';
   const explicitEntry = typeof opts?.entry === 'string' && opts.entry.trim() ? opts.entry.trim().replace(/\\/g, '/').replace(/^\/+/, '') : '';
+  if (!ws.root) throw new Error('open a working directory first');
   // A discovered scene passes its real entry; never scaffold over it.
   const entry = explicitEntry || (mode === '2d' ? 'src/main2d.js' : 'src/main.js');
   if (explicitEntry) {
     // The entry already exists: it is the user's code. Link, do not generate.
     const exists = await fs.promises.stat(ws.resolve(entry)).then(() => true).catch(() => false);
-    if (!exists && opts?.scaffold !== false) project.scaffold(mode, entry);
-  } else if (opts?.scaffold !== false) project.scaffold(mode, entry);
-  const config = project.writeConfig({ mode, entry });
-  const origin = await ensurePreview();
-  return { config, origin };
+    if (!exists && opts?.scaffold !== false && write) project.scaffold(mode, entry);
+  } else if (opts?.scaffold !== false && write) project.scaffold(mode, entry);
+  let config;
+  if (write) config = project.writeConfig({ mode, entry, devUrl: opts?.devUrl ?? '' });
+  else {
+    // Ephemeral config for this session only.
+    config = project.normalize({ ...project.readConfig(), mode, entry, devUrl: opts?.devUrl || project.readConfig()?.devUrl || '' });
+    project.config = null; // force ensurePreview() to (re)start with this config
+  }
+  const origin = await ensurePreview(config);
+  return { config, origin, persisted: write };
   } catch (err) { console.error('project:create failed', err && err.stack || err); throw err; }
 });
 ipcHandle('project:open', async () => {
@@ -213,7 +224,14 @@ ipcHandle('project:scenes', async () => {
   return discoverScenes(ws.root);
 });
 
-async function ensurePreview() {
+async function ensurePreview(explicitConfig) {
+  if (explicitConfig) {
+    // A session-only config (discovered scene, not persisted): restart the
+    // server whenever it differs from what is currently running.
+    if (project.server && project.config && JSON.stringify(project.config) === JSON.stringify(explicitConfig)) return project.origin;
+    await project.stop();
+    return project.startWith(explicitConfig);
+  }
   if (project.server) {
     // Restart when the config changed (mode/entry/three) so the shell matches.
     const fresh = project.readConfig();
