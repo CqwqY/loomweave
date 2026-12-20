@@ -111,6 +111,11 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 
 /* ---- workspace grid (Ardot: explorer 240 | viewport 1fr | right 300) ---- */
 #workspace { display: grid; grid-template-columns: 240px minmax(0, 1fr) 300px; min-height: 0; }
+/* Explicit columns so a hidden pane (display:none drops it out of the grid
+   entirely) cannot shift its neighbours into the wrong track. */
+#files { grid-column: 1; grid-row: 1; }
+#center { grid-column: 2; grid-row: 1; }
+#right-col { grid-column: 3; grid-row: 1; }
 .panel { background: var(--bg2); display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 #files { border-right: 1px solid var(--border); }
 #right-col { border-left: 1px solid var(--border); }
@@ -298,23 +303,43 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 }
 .insp-add-comp button:hover { color: var(--fg); border-color: var(--fg); border-style: solid; }
 
+/* ---- modal dialog (startup "restore torn-out panels?" prompt) ---- */
+.modal-mask {
+  position: fixed; inset: 0; z-index: 1100; display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.55);
+}
+.modal {
+  min-width: 320px; max-width: 460px; padding: 16px 18px 14px;
+  background: var(--bg2); border: 1px solid var(--border2); border-radius: 4px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.6); font-size: 12px;
+}
+.modal-title { font-size: 13px; font-weight: 600; color: var(--fg); margin-bottom: 8px; }
+.modal-text { color: var(--muted); line-height: 1.6; margin: 0 0 14px; }
+.modal-text b { color: var(--fg); font-weight: 500; }
+.modal-input {
+  width: 100%; box-sizing: border-box; margin: 0 0 14px; padding: 6px 8px;
+  background: var(--bg); color: var(--fg); border: 1px solid var(--border2); border-radius: 3px;
+  font: inherit; font-family: Consolas, "Courier New", monospace;
+}
+.modal-input:focus { outline: none; border-color: var(--accent); }
+.modal-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.modal-btn {
+  padding: 5px 14px; border: 1px solid var(--border2); border-radius: 3px;
+  background: var(--bg3); color: var(--fg); font: inherit; cursor: pointer;
+}
+.modal-btn:hover { border-color: var(--fg); }
+.modal-btn.primary { background: var(--accent); color: #0a0a0a; border-color: var(--accent); }
+.modal-btn.primary:hover { background: var(--accent2); border-color: var(--accent2); }
+
 /* ---- window system: docked panels are normal grid children; a torn-out
    panel becomes a fixed-position window with a resize grip and a pin button */
 .tb-sep { width: 1px; height: 16px; background: var(--border2); margin: 0 4px; }
 .win-drag-handle { cursor: grab; user-select: none; }
 .win-drag-handle:active { cursor: grabbing; }
-.floating {
-  position: fixed !important; z-index: 900;
-  background: var(--bg2); border: 1px solid var(--border2); border-radius: 4px;
-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.6);
-  display: flex; flex-direction: column; min-width: 0; min-height: 0;
-}
-.floating > .panel-header { border-bottom: 1px solid var(--border); cursor: grab; }
-.floating.hidden-window { display: none; }
 .hidden-window { display: none !important; }
-/* A dock whose occupant left (floating/hidden) must not leave its border behind. */
-#files.hidden-window, #files.floating { border-right-color: transparent; }
-#console.hidden-window, #console.floating { border-top-color: transparent; }
+/* A dock whose occupant left (hidden) must not leave its border behind. */
+#files.hidden-window { border-right-color: transparent; }
+#console.hidden-window { border-top-color: transparent; }
 
 /* Torn-out panel: its dock hides (the panel lives in its own window now);
    a dock-preview highlights the dock while the panel window hovers over it. */
@@ -324,11 +349,11 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
   content: ''; position: absolute; pointer-events: none; z-index: 50;
   background: rgba(200, 200, 200, 0.08); box-shadow: inset 0 0 0 2px var(--accent2);
 }
-/* The hot-zone matches the main process's dockZoneFor(): left 25% for the
-   explorer, bottom 30% of the middle for the console, right 25% for the
-   hierarchy/inspector column, whole column when that is the target. */
-#workspace.dock-preview::after { left: 0; top: 0; bottom: 0; width: 25%; }
-#center-body.dock-preview::after { left: 0; right: 0; bottom: 0; height: 30%; }
+/* The hot-zone matches the main process's dockZoneFor(): left 35% for the
+   explorer, bottom 40% of the middle 60% for the console, right 35% for the
+   hierarchy/inspector column (whole column when that is the target). */
+#workspace.dock-preview::after { left: 0; top: 0; bottom: 0; width: 35%; }
+#center-body.dock-preview::after { left: 20%; right: 20%; bottom: 0; height: 40%; }
 #right-col.dock-preview::after { inset: 0; }
 
 /* Panel window (public/panel.js): one panel fills the window under a
@@ -342,16 +367,6 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .panel-mode #workspace > .panel, .panel-mode #workspace > .side-section, .panel-mode .panel-reparented { position: absolute; inset: 0; width: auto; height: auto; border: none; flex: none; }
 .panel-mode .tree-item, .panel-mode .file-item, .panel-mode .log-list > * { -webkit-app-region: no-drag; }
 .panel-mode .insp-body { padding: 8px 10px; overflow: auto; }
-.win-pin {
-  margin-left: auto; font-size: 11px; padding: 1px 8px; border: 1px solid var(--border2);
-  color: var(--muted); background: var(--bg3); border-radius: 3px; cursor: pointer;
-}
-.win-pin:hover { color: var(--fg); border-color: var(--fg); }
-.win-resize {
-  position: absolute; right: 0; bottom: 0; width: 14px; height: 14px; cursor: nwse-resize; z-index: 2;
-  background: linear-gradient(135deg, transparent 0 50%, var(--border2) 50% 55%, transparent 55% 70%, var(--border2) 70% 75%, transparent 75%);
-}
-.win-resize:hover { background: linear-gradient(135deg, transparent 0 50%, var(--fg) 50% 55%, transparent 55% 70%, var(--fg) 70% 75%, transparent 75%); }
 
 /* ---- file explorer (VSCode style) ---- */
 .file-tree { flex: 1; overflow: auto; padding: 4px 0; user-select: none; }

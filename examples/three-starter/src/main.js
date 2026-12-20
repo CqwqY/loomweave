@@ -72,8 +72,11 @@ export async function mount({ mount, THREE: THREE_FROM_HOST } = {}) {
   });
 
   // The hand-off. Everything the editor does goes through these references.
-  if (typeof mount === 'function') mount({ mode: '3d', scene, camera, renderer, objects, raycast });
-  return { scene, camera, renderer, objects, raycast };
+  // THREE is handed over too: the editor's bridge needs the project's own
+  // Matrix4 / Vector3 / EdgesGeometry classes to compute an object's oriented
+  // box and outline edges without loading a second copy of three.
+  if (typeof mount === 'function') mount({ mode: '3d', scene, camera, renderer, objects, raycast, THREE: T });
+  return { scene, camera, renderer, objects, raycast, THREE: T };
 }
 
 // Standalone: fetch the scene document, stash it for mount(), then run.

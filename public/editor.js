@@ -244,16 +244,26 @@ function buildOverlayShape() {
   const { w, h } = overlaySize();
   if (w === 0 || h === 0) return null;
   const lines = [], hits = [];
-  // Selection box: 12 edges of the oriented box (hugs a rotated object),
-  // falling back to the world-space AABB when no corners are available.
+  // Selection: the object's own silhouette edges when the bridge reported
+  // them (what the user asked for: "show the outline, not a box"); otherwise
+  // the 12 edges of the oriented box, falling back to the world-space AABB.
   if (selBoxOverlay.visible) {
     const sel = doc.entities.get(state.selected);
-    const corners = sel?.liveCorners;
-    const c = corners
-      ? corners.map((p) => projectToOverlay(new THREE.Vector3(p[0], p[1], p[2])))
-      : (() => { const b = selBoxOverlay.box, out = []; for (let i = 0; i < 8; i++) out.push(projectToOverlay(new THREE.Vector3((i & 1) ? b.max.x : b.min.x, (i & 2) ? b.max.y : b.min.y, (i & 4) ? b.max.z : b.min.z))); return out; })();
-    const E = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
-    for (const [a, d] of E) if (c[a] && c[d]) lines.push({ pts: [[c[a].x, c[a].y], [c[d].x, c[d].y]], color: SEL_COLOR, width: 1.5 });
+    const edges = sel?.liveEdges;
+    if (edges && edges.length) {
+      for (const s of edges) {
+        const a = projectToOverlay(new THREE.Vector3(s[0], s[1], s[2]));
+        const d = projectToOverlay(new THREE.Vector3(s[3], s[4], s[5]));
+        if (a && d) lines.push({ pts: [[a.x, a.y], [d.x, d.y]], color: SEL_COLOR, width: 1.25 });
+      }
+    } else {
+      const corners = sel?.liveCorners;
+      const c = corners
+        ? corners.map((p) => projectToOverlay(new THREE.Vector3(p[0], p[1], p[2])))
+        : (() => { const b = selBoxOverlay.box, out = []; for (let i = 0; i < 8; i++) out.push(projectToOverlay(new THREE.Vector3((i & 1) ? b.max.x : b.min.x, (i & 2) ? b.max.y : b.min.y, (i & 4) ? b.max.z : b.min.z))); return out; })();
+      const E = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
+      for (const [a, d] of E) if (c[a] && c[d]) lines.push({ pts: [[c[a].x, c[a].y], [c[d].x, c[d].y]], color: SEL_COLOR, width: 1.5 });
+    }
   }
   // Gizmo arrows. The hovered axis is drawn thicker so it reads as highlighted.
   if (liveGizmo.visible) {
@@ -391,6 +401,40 @@ function placeLiveGizmo(pos) {
   liveGizmo.visible = state.mode === 'edit';
 }
 
+// In-app replacement for window.prompt(), which Electron 45 removed
+// ("prompt() is not supported"). Resolves to the trimmed string, or null when
+// cancelled. The main window owns it; a torn-out panel that needs a name gets
+// the same dialog through the 'prompt' panel message (see onPanelAction).
+let askResolve = null;
+function askText(title, value = '') {
+  return new Promise((resolve) => {
+    if (askResolve) askResolve(null);
+    const el = document.createElement('div');
+    el.className = 'modal-mask';
+    el.innerHTML = `<div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-title">${escapeHtml(title)}</div>
+      <input type="text" class="modal-input" value="${escapeHtml(value)}" spellcheck="false" />
+      <div class="modal-actions">
+        <button type="button" class="modal-btn primary" data-r="ok">确定</button>
+        <button type="button" class="modal-btn" data-r="cancel">取消</button>
+      </div>
+    </div>`;
+    document.body.appendChild(el);
+    const input = el.querySelector('input');
+    const done = (v) => { el.remove(); window.removeEventListener('keydown', onKey, true); askResolve = null; resolve(v); };
+    const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); done(null); } else if (e.key === 'Enter') { e.stopPropagation(); done(input.value.trim()); } };
+    el.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-r]');
+      if (!b) return;
+      done(b.dataset.r === 'ok' ? input.value.trim() : null);
+    });
+    window.addEventListener('keydown', onKey, true);
+    askResolve = done;
+    setTimeout(() => { input.focus(); input.select(); }, 0);
+    pushOverlayState();
+  });
+}
+
 // Keep both selection boxes in sync (main viewport vs live overlay).
 function setSelBoxVisible(v) { selBox.visible = v; selBoxOverlay.visible = v; }
 
@@ -410,8 +454,11 @@ function select(id) {
       liveBounds(e.live.object).then((b) => {
         if (b && state.selected === id && b.min && b.max) {
           selBox.box.min.set(...b.min); selBox.box.max.set(...b.max);
-          // Oriented corners hug a rotated object; the AABB is the fallback.
-          e.liveCorners = Array.isArray(b.corners) && b.corners.length === 8 ? b.corners : null;
+          // Outline edges are preferred; oriented corners then the AABB are
+          // the fallbacks for objects without mesh geometry.
+          e.liveEdges = Array.isArray(b.edges) && b.edges.length ? b.edges : null;
+          e.liveCorners = !e.liveEdges && Array.isArray(b.corners) && b.corners.length === 8 ? b.corners : null;
+          overlayLastShape = '';
           setSelBoxVisible(state.mode === 'edit');
         }
       });
@@ -1051,7 +1098,7 @@ function expandTo(path) {
 // ---- explorer context menu + drag & drop --------------------------------------------
 
 const ctx = document.getElementById('ctx-menu');
-function hideCtx() { ctx.classList.add('hidden'); }
+function hideCtx() { ctx.classList.add('hidden'); pushOverlayState(); }
 window.addEventListener('pointerdown', (e) => { if (!ctx.contains(e.target)) hideCtx(); });
 window.addEventListener('blur', hideCtx);
 function showMenu(items, x, y) {
@@ -1074,6 +1121,7 @@ function showMenu(items, x, y) {
   ctx.style.top = top + 'px';
   ctx.style.maxHeight = Math.max(80, innerHeight - 8) + 'px';
   ctx.style.overflowY = 'auto';
+  pushOverlayState();
 }
 
 function wireTreeDnd(root) {
@@ -1149,9 +1197,12 @@ async function pasteInto(dir) {
 
 async function newFile(inDir = '') {
   if (!fileState.dir) return toast('先打开一个工作目录');
-  const name = prompt('新文件路径 (相对工作目录，可用 / 建子目录)', (inDir ? inDir.replace(/\/$/, '') + '/' : '') + 'untitled.js');
+  const name = await askText('新文件路径 (相对工作目录，可用 / 建子目录)', (inDir ? inDir.replace(/\/$/, '') + '/' : '') + 'untitled.js');
   if (!name) return;
-  const clean = name.trim().replace(/^\/+/, '');
+  await newFileAs(name);
+}
+async function newFileAs(name) {
+  const clean = String(name).trim().replace(/^\/+/, '');
   const r = await lw().createFile(clean);
   if (!r?.ok) { toast('新建失败: ' + r.error); log(`新建失败 ${clean}: ${r.error}`, 'err'); return; }
   expandTo(r.value); selectedFilePath = r.value;
@@ -1162,9 +1213,12 @@ async function newFile(inDir = '') {
 
 async function newDir(inDir = '') {
   if (!fileState.dir) return toast('先打开一个工作目录');
-  const name = prompt('新文件夹路径 (相对工作目录)', (inDir ? inDir.replace(/\/$/, '') + '/' : '') + 'new-folder');
+  const name = await askText('新文件夹路径 (相对工作目录)', (inDir ? inDir.replace(/\/$/, '') + '/' : '') + 'new-folder');
   if (!name) return;
-  const clean = name.trim().replace(/^\/+/, '');
+  await newDirAs(name);
+}
+async function newDirAs(name) {
+  const clean = String(name).trim().replace(/^\/+/, '');
   const r = await lw().createDir(clean);
   if (!r?.ok) { toast('新建失败: ' + r.error); return; }
   expandTo(r.value); fileState.expanded.add(r.value);
@@ -1183,7 +1237,7 @@ async function removeFile(path) {
 }
 
 async function renameFile(path) {
-  const to = prompt('重命名为 (相对工作目录)', path);
+  const to = await askText('重命名为 (相对工作目录)', path);
   if (!to || to === path) return;
   const r = await lw().renameFile(path, to.trim());
   if (!r?.ok) { toast('重命名失败: ' + r.error); log(`重命名失败 ${path}: ${r.error}`, 'err'); return; }
@@ -1205,9 +1259,11 @@ async function initWorkspace() {
   initWindowDragging();
   applyWinLayout();
   lw().onPanelMsg((from, msg) => onPanelAction(from, msg));
-  // Panels torn out in a previous session were closed with the main window;
-  // bring them back as windows so the saved layout means something.
-  for (const id of [...winState.torn]) lw().panelOpen(id, null).then(() => setTimeout(() => broadcastPanel(id), 300));
+  // Panels torn out in a previous session were closed with the main window.
+  // Ask before bringing them back: the user may have torn them out for a
+  // one-off task and want the plain docked layout this time.
+  const torn = [...winState.torn];
+  if (torn.length) restorePanelsPrompt(torn);
   lw().onWorkspaceChanged(applyWorkspace);
   lw().onFsChanged(() => scheduleTreeRefresh());
   lw().onPreviewMessage((type, detail) => onPreviewMessage(type, detail));
@@ -1228,6 +1284,7 @@ function closePopover() {
   popoverEl.remove();
   popoverEl = null;
   document.removeEventListener('pointerdown', popoverOutside, true);
+  pushOverlayState();
 }
 function popoverOutside(e) {
   if (popoverEl && !popoverEl.contains(e.target) && !e.target.closest?.('[data-popover-trigger]')) closePopover();
@@ -1246,6 +1303,7 @@ function openPopover(trigger, build) {
   el.style.top = Math.max(4, Math.min(r.bottom + 4, innerHeight - h - 4)) + 'px';
   popoverEl = el;
   setTimeout(() => document.addEventListener('pointerdown', popoverOutside, true), 0);
+  pushOverlayState();
   return el;
 }
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePopover(); });
@@ -1308,6 +1366,9 @@ function applyWinLayout() {
     el.classList.toggle('torn-window', isTorn(id));
   }
   relayoutDocks();
+  // The project BrowserView is positioned from DOM rects; a pane that just
+  // hid, tore out or docked moved those rects.
+  schedulePreviewLayout();
 }
 
 // Tear a docked panel out into its own window.
@@ -1344,6 +1405,33 @@ function toggleWindowHidden(id) {
   applyWinLayout();
 }
 
+// Startup prompt: restore the panels that were torn out last time, or start
+// docked. "Restore" re-opens each saved panel as its own window; "docked"
+// clears the saved tear-out state so the prompt does not return next launch.
+function restorePanelsPrompt(ids) {
+  const names = ids.map((id) => WINDOWS[id]?.title || id).join('、');
+  const el = document.createElement('div');
+  el.className = 'modal-mask';
+  el.innerHTML = `<div class="modal" role="dialog" aria-modal="true">
+    <div class="modal-title">恢复上次的窗口布局？</div>
+    <p class="modal-text">上次退出时这些面板是独立窗口：<b>${escapeHtml(names)}</b>。要按原样重新打开，还是全部停靠回主窗口？</p>
+    <div class="modal-actions">
+      <button type="button" class="modal-btn primary" data-r="restore">恢复独立窗口</button>
+      <button type="button" class="modal-btn" data-r="dock">全部停靠</button>
+    </div>
+  </div>`;
+  document.body.appendChild(el);
+  el.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-r]');
+    if (!b) return;
+    el.remove();
+    pushOverlayState();
+    if (b.dataset.r === 'dock') { winState.torn = []; saveWinLayout(); applyWinLayout(); return; }
+    for (const id of ids) lw().panelOpen(id, null).then(() => setTimeout(() => broadcastPanel(id), 300));
+  });
+  pushOverlayState();
+}
+
 // ---- panel content mirroring --------------------------------------------------------
 // The torn-out panel draws what we send. Hierarchy / explorer / console go
 // as HTML (they are lists); the inspector goes as structured fields so the
@@ -1357,9 +1445,13 @@ function panelContainerHtml(id) {
   return el.innerHTML;
 }
 function headHtml(el) {
-  // Strip interactive children we cannot forward meaningfully (inputs).
+  // Keep interactive children (layer toggles, tool buttons) in a torn-out
+  // panel: panel.js forwards their events by element id and we dispatch the
+  // same handler the docked copy uses. Only .panel-tools *inputs* that need
+  // richer state would be dropped; none exist today.
   const h = el.querySelector(':scope > .panel-header');
-  return h ? [...h.childNodes].map((n) => n.nodeType === 3 ? n.textContent : (n.matches?.('button, input, label, .panel-tools') ? '' : n.outerHTML)).join('') : '';
+  if (!h) return '';
+  return [...h.childNodes].map((n) => n.nodeType === 3 ? n.textContent : n.outerHTML).join('');
 }
 
 function inspectorPayload() {
@@ -1410,6 +1502,26 @@ function applyPanelAction(from, msg) {
   if (act === 'removeComponent') { const e = doc.entities.get(id); if (e) { e.components.delete(arg); renderInspector(); rebuildViews(); broadcastAllPanels(); } return; }
   if (act === 'openFile') { openFile(arg); return; }
   if (act === 'toggleDir') { toggleDir(arg); broadcastPanel('files'); return; }
+  if (act === 'layer') { const k = msg.arg === 'world' ? 'world' : 'ui'; state.layerVisible[k] = !!msg.value; const cb = document.getElementById(k === 'world' ? 'layer-world' : 'layer-ui'); if (cb) cb.checked = state.layerVisible[k]; rebuildViews(); return; }
+  // Header tool buttons from a torn-out panel: run the docked copy's own
+  // handler by clicking the real button, so there is exactly one code path.
+  // The two "new ..." buttons open a prompt() first; that prompt must appear
+  // in the panel the user is looking at, so the panel asks for the name and
+  // sends it back as act='new'.
+  if (act === 'click') {
+    const id = String(msg.arg || '');
+    if (id === 'btn-new-file' || id === 'btn-new-dir') {
+      lw().panelSend(from, { type: 'prompt', title: id === 'btn-new-file' ? '新文件路径 (相对工作目录，可用 / 建子目录)' : '新文件夹路径 (相对工作目录)', value: id === 'btn-new-file' ? 'untitled.js' : 'new-folder', kind: id === 'btn-new-file' ? 'file' : 'dir' });
+      return;
+    }
+    const b = document.getElementById(id); if (b && b.closest('.panel-header')) b.click(); return;
+  }
+  if (act === 'new') {
+    const name = String(msg.value || '').trim().replace(/^\/+/, '');
+    if (!name) return;
+    if (msg.arg === 'dir') { newDirAs(name); return; }
+    newFileAs(name); return;
+  }
   if (act === 'clearLog') { document.getElementById('log-list').innerHTML = ''; broadcastPanel('console'); return; }
 }
 
@@ -1720,7 +1832,17 @@ async function writeLiveTransform(entityId, key, arr) {
   if (!e?.live) return false;
   const ok = await liveExec('write', e.live.object, key === 'position' ? { position: arr } : key === 'rotation' ? { rotation: arr } : { scale: arr });
   if (ok) { await liveExec('redraw'); log(`写入项目对象 ${e.live.object}.${key}`, 'ok'); }
+  // World-space outline edges depend on the object's matrix; re-read them so
+  // the selection outline follows a rotation/scale (position needs no refresh).
+  if (ok && key !== 'position' && state.selected === entityId) refreshLiveEdges(e);
   return !!ok;
+}
+async function refreshLiveEdges(e) {
+  const b = await liveBounds(e.live.object);
+  if (!b || state.selected !== e.id) return;
+  e.liveEdges = Array.isArray(b.edges) && b.edges.length ? b.edges : null;
+  e.liveCorners = !e.liveEdges && Array.isArray(b.corners) && b.corners.length === 8 ? b.corners : null;
+  overlayLastShape = '';
 }
 
 // Pick inside the project by normalised viewport coordinates.
@@ -1996,13 +2118,20 @@ async function stopPreview({ silent = false } = {}) {
 // host reports its rectangle in window coordinates; the main process clamps it
 // and hides the view when the rectangle is empty (pane collapsed / hidden).
 let previewLayoutTimer = null;
-function schedulePreviewLayout() { clearTimeout(previewLayoutTimer); previewLayoutTimer = setTimeout(layoutPreview, 30); }
+function schedulePreviewLayout(force) { clearTimeout(previewLayoutTimer); previewLayoutTimer = setTimeout(layoutPreview, force ? 0 : 30); }
+// The project preview is a native layer that always sits above the editor's
+// DOM, so any popover / modal / context menu opened over it would be hidden.
+// While such an overlay is on screen the BrowserView is parked off-window
+// (the editor still owns all state; the project page keeps running). Every
+// overlay opener/closer calls pushOverlayState().
+function pushOverlayState() { schedulePreviewLayout(true); }
+function domOverlayOpen() { return !!document.querySelector('.modal-mask, .popover, #ctx-menu:not(.hidden)'); }
 async function layoutPreview() {
   const running = live.activeScene || live.mounted;
   if (!running || !lw()?.previewBounds) return;
   const host = document.getElementById('preview-browser-host');
   const r = host.getBoundingClientRect();
-  const onScreen = state.view === 'viewport' && r.width > 0 && r.height > 0;
+  const onScreen = state.view === 'viewport' && r.width > 0 && r.height > 0 && !domOverlayOpen();
   const runningBtn = document.getElementById('btn-preview-browser');
   runningBtn.classList.toggle('running', !!running);
   runningBtn.innerHTML = running ? '&#9632; 停止' : '&#9654; 运行';
@@ -2389,7 +2518,7 @@ renderTree();
 // The self-test asserts the default layout, so start it from a clean window
 // state instead of whatever the user last tore out.
 if (new URLSearchParams(location.search).has('selftest')) {
-  winState.floating = {}; winState.hidden = [];
+  winState.torn = []; winState.hidden = [];
 }
 wireEditor();
 renderTabs();
@@ -2401,7 +2530,7 @@ initProjectHome();
 bridge.connect();
 // Debug handle for CDP-driven probes (.tmp/*.cjs): module scope is invisible
 // to Runtime.evaluate, so expose the few entry points the probes need.
-window.__lwDebug = { tearOut, dockBack, winState, state, doc, select, WINDOWS };
+window.__lwDebug = { tearOut, dockBack, winState, state, doc, select, WINDOWS, toggleWindowHidden, applyWinLayout, layoutPreview };
 
 // Self-test hook: `index.html?selftest=1` runs a functional check and prints a
 // machine-readable line to the console. Electron main captures it and exits

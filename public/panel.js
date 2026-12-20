@@ -36,12 +36,25 @@ function start() {
     if (!t) return;
     lw.panelSend('main', { type: 'action', act: t.dataset.act, id: t.dataset.id, arg: t.dataset.arg });
   });
+  // Header tool buttons (new file / new dir / collapse / clear log...) carry
+  // only an id; forward by id so the main window runs its own handler.
+  el?.addEventListener('click', (e) => {
+    const b = e.target.closest('.panel-header button[id]');
+    if (!b) return;
+    lw.panelSend('main', { type: 'action', act: 'click', arg: b.id });
+  });
   el?.addEventListener('change', (e) => {
     const t = e.target.closest('[data-field]');
     // vec3 inputs are handled by the capture-phase listener below (needs index).
     if (!t || t.dataset.idx != null) return;
     const v = t.type === 'checkbox' ? t.checked : t.type === 'number' ? Number(t.value) : t.value;
     lw.panelSend('main', { type: 'field', id: t.dataset.id, cid: t.dataset.cid, key: t.dataset.field, value: v });
+  });
+  // Layer visibility toggles live in the hierarchy header (no data-field).
+  el?.addEventListener('change', (e) => {
+    const t = e.target;
+    if (t.id !== 'layer-world' && t.id !== 'layer-ui') return;
+    lw.panelSend('main', { type: 'action', act: 'layer', arg: t.id === 'layer-world' ? 'world' : 'ui', value: t.checked });
   });
   lw.onPanelMsg((from, msg) => { if (from === 'main') onMain(msg); });
   lw.panelSend('main', { type: 'ready' });
@@ -59,6 +72,29 @@ function onMain(msg) {
   if (!el) return;
   if (msg.type === 'html') { el.innerHTML = msg.html; return; }
   if (msg.type === 'inspector') { renderInspector(el, msg); return; }
+  if (msg.type === 'prompt') { askText(msg.title, msg.value, (v) => lw.panelSend('main', { type: 'action', act: 'new', arg: msg.kind, value: v })); return; }
+}
+
+// In-app text prompt (window.prompt is unavailable in Electron). Resolves
+// null on cancel / Escape.
+function askText(title, value, done) {
+  const el = document.createElement('div');
+  el.className = 'modal-mask';
+  el.innerHTML = `<div class="modal" role="dialog" aria-modal="true">
+    <div class="modal-title">${esc(title)}</div>
+    <input type="text" class="modal-input" value="${esc(value || '')}" spellcheck="false" />
+    <div class="modal-actions">
+      <button type="button" class="modal-btn primary" data-r="ok">确定</button>
+      <button type="button" class="modal-btn" data-r="cancel">取消</button>
+    </div>
+  </div>`;
+  document.body.appendChild(el);
+  const input = el.querySelector('input');
+  const finish = (v) => { el.remove(); window.removeEventListener('keydown', onKey, true); done(v); };
+  const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); finish(null); } else if (e.key === 'Enter') { e.stopPropagation(); finish(input.value.trim()); } };
+  el.addEventListener('click', (e) => { const b = e.target.closest('[data-r]'); if (!b) return; finish(b.dataset.r === 'ok' ? input.value.trim() : null); });
+  window.addEventListener('keydown', onKey, true);
+  setTimeout(() => { input.focus(); input.select(); }, 0);
 }
 
 // Inspector form built from structured data so typing into a field never

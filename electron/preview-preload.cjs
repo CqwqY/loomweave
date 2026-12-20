@@ -76,38 +76,71 @@ contextBridge.executeInMainWorld({
       bounds: (id) => {
         const h = window.__lw;
         const o = h?.objects?.[id];
-        if (!o) return null;
-        if (o.isObject3D && h.THREE) {
-          try {
-            o.updateWorldMatrix(true, true);
-            // Geometry-space bounding box == the object's local frame, so its
-            // 8 corners pushed through matrixWorld form an oriented box that
-            // hugs the object even when rotated. For groups, union the local
-            // boxes of every mesh descendant (each expressed in `o`'s frame).
-            const local = new h.THREE.Box3();
-            const inv = new h.THREE.Matrix4().copy(o.matrixWorld).invert();
-            o.traverse((n) => {
-              if (!n.geometry) return;
-              if (!n.geometry.boundingBox) n.geometry.computeBoundingBox();
-              const b = n.geometry.boundingBox.clone();
-              // n's geometry -> world -> o's frame
-              b.applyMatrix4(n.matrixWorld);
-              b.applyMatrix4(inv);
-              local.union(b);
-            });
-            if (local.isEmpty()) return null;
-            const corners = [];
-            for (let i = 0; i < 8; i++) {
-              const v = new h.THREE.Vector3((i & 1) ? local.max.x : local.min.x, (i & 2) ? local.max.y : local.min.y, (i & 4) ? local.max.z : local.min.z);
-              v.applyMatrix4(o.matrixWorld);
-              corners.push([v.x, v.y, v.z]);
-            }
-            const world = new h.THREE.Box3().setFromPoints(corners.map((c) => new h.THREE.Vector3(c[0], c[1], c[2])));
-            return { min: world.min.toArray(), max: world.max.toArray(), corners };
-          } catch { return null; }
+        if (!o || !o.isObject3D) {
+          if (o && typeof o.bounds === 'function') { try { const b = o.bounds(); return { min: [b.x, b.y, 0], max: [b.x + b.w, b.y + b.h, 0] }; } catch { return null; } }
+          return null;
         }
-        if (typeof o.bounds === 'function') { try { const b = o.bounds(); return { min: [b.x, b.y, 0], max: [b.x + b.w, b.y + b.h, 0] }; } catch { return null; } }
-        return null;
+        // Prefer the project's handed-over THREE; otherwise derive the classes
+        // from the object's own prototype chain (a project that never passed
+        // THREE still gets a hugging box; EdgesGeometry needs the real module,
+        // so the outline is simply absent in that case).
+        const T = h.THREE || {
+          Box3: o.geometry?.boundingBox?.constructor,
+          Matrix4: o.matrixWorld?.constructor,
+          Vector3: o.position?.constructor,
+          EdgesGeometry: null
+        };
+        if (!T.Box3 || !T.Matrix4 || !T.Vector3) return null;
+        try {
+          o.updateWorldMatrix(true, true);
+          // Geometry-space bounding box == the object's local frame, so its
+          // 8 corners pushed through matrixWorld form an oriented box that
+          // hugs the object even when rotated. For groups, union the local
+          // boxes of every mesh descendant (each expressed in `o`'s frame).
+          const local = new T.Box3();
+          const inv = new T.Matrix4().copy(o.matrixWorld).invert();
+          o.traverse((n) => {
+            if (!n.geometry) return;
+            if (!n.geometry.boundingBox) n.geometry.computeBoundingBox();
+            const b = n.geometry.boundingBox.clone();
+            // n's geometry -> world -> o's frame
+            b.applyMatrix4(n.matrixWorld);
+            b.applyMatrix4(inv);
+            local.union(b);
+          });
+          if (local.isEmpty()) return null;
+          const corners = [];
+          for (let i = 0; i < 8; i++) {
+            const v = new T.Vector3((i & 1) ? local.max.x : local.min.x, (i & 2) ? local.max.y : local.min.y, (i & 4) ? local.max.z : local.min.z);
+            v.applyMatrix4(o.matrixWorld);
+            corners.push([v.x, v.y, v.z]);
+          }
+          const world = new T.Box3().setFromPoints(corners.map((c) => new T.Vector3(c[0], c[1], c[2])));
+          // Outline: the mesh's own silhouette edges (EdgesGeometry drops the
+          // diagonals between coplanar triangles), in world space so the
+          // editor can project them through its camera copy. Capped so a
+          // heavy mesh cannot flood the IPC channel.
+          const edges = [];
+          if (T.EdgesGeometry) {
+            try {
+              let budget = 720;
+              o.traverse((n) => {
+                if (!n.geometry || budget <= 0) return;
+                const eg = new T.EdgesGeometry(n.geometry, 28);
+                const pos = eg.attributes.position;
+                const a = new T.Vector3(), b2 = new T.Vector3();
+                for (let i = 0; i + 1 < pos.count && budget > 0; i += 2) {
+                  a.fromBufferAttribute(pos, i).applyMatrix4(n.matrixWorld);
+                  b2.fromBufferAttribute(pos, i + 1).applyMatrix4(n.matrixWorld);
+                  edges.push([a.x, a.y, a.z, b2.x, b2.y, b2.z]);
+                  budget--;
+                }
+                eg.dispose();
+              });
+            } catch { /* non-mesh geometry: outline simply absent */ }
+          }
+          return { min: world.min.toArray(), max: world.max.toArray(), corners, edges: edges.length ? edges : null };
+        } catch { return null; }
       },
       redraw: () => { const h = window.__lw; if (h && typeof h.draw === 'function') { try { h.draw(); } catch { /* project's problem */ } } },
       // Re-emit resize so the project re-fits its renderer/camera after the

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, BrowserView, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, BrowserView, ipcMain, dialog, shell, screen } = require('electron');
 const path = require('node:path');
 const os = require('node:os');
 const fs = require('node:fs');
@@ -350,16 +350,51 @@ function dockZoneFor(id) {
   const b = mainWindow.getContentBounds();
   const [w, h] = [b.width, b.height];
   const [px, py] = [b.x, b.y];
-  if (id === 'files') return { x: px, y: py, w: Math.round(w * 0.25), h };
-  if (id === 'console') return { x: px + Math.round(w * 0.25), y: py + h - Math.round(h * 0.3), w: Math.round(w * 0.5), h: Math.round(h * 0.3) };
-  return { x: px + w - Math.round(w * 0.25), y: py, w: Math.round(w * 0.25), h };  // hierarchy, inspector
+  // Zones are a little wider than the docks they stand for: a torn-out panel
+  // is dragged by hand, and the highlight must be reachable without pixel aim.
+  if (id === 'files') return { x: px, y: py, w: Math.round(w * 0.35), h };
+  if (id === 'console') return { x: px + Math.round(w * 0.2), y: py + h - Math.round(h * 0.4), w: Math.round(w * 0.6), h: Math.round(h * 0.4) };
+  return { x: px + w - Math.round(w * 0.35), y: py, w: Math.round(w * 0.35), h };  // hierarchy, inspector
+}
+
+// A panel torn from a dock would otherwise open right on top of the main
+// window (the tear-out offset is only 40px), which reads as a shrunken,
+// mis-shaped viewport rather than a separate window. Park it just outside the
+// main window on the side it was torn from, clamped to the screen's work area.
+function nudgeOutOfDock(id, bounds) {
+  const z = dockZoneFor(id);
+  if (!z || !bounds) return bounds;
+  const w = Math.max(360, Math.round(bounds.width || 480)), h = Math.max(320, Math.round(bounds.height || 480));
+  const main = mainWindow.getContentBounds();
+  // The main window's full rectangle (not just the hot-zone) is what the panel
+  // must clear; otherwise it floats over the editor like a broken viewport.
+  const mainL = main.x, mainR = main.x + main.width;
+  const cx = bounds.left + w / 2;
+  const overlaps = cx > mainL && cx < mainR;
+  if (!overlaps) return bounds;
+  const wa = screen.getDisplayMatching({ x: bounds.left, y: bounds.top, width: w, height: h }).workArea;
+  const fits = (x) => x >= wa.x && x + w <= wa.x + wa.width;
+  // Right-column panels go right of the main window; the explorer goes left;
+  // the console goes below if there is room, otherwise right.
+  const preferRight = id === 'hierarchy' || id === 'inspector' || id === 'console';
+  let left = preferRight ? mainR + 16 : mainL - w - 16;
+  if (!fits(left)) left = preferRight ? mainL - w - 16 : mainR + 16;
+  if (!fits(left)) left = wa.x + wa.width - w;
+  let top = bounds.top;
+  if (id === 'console') { top = main.y + main.height + 16; if (top + h > wa.y + wa.height) top = bounds.top; }
+  top = Math.min(Math.max(top, wa.y), Math.max(wa.y, wa.y + wa.height - h));
+  return { ...bounds, left: Math.round(left), top: Math.round(top) };
 }
 
 function createPanelWindow(id, bounds) {
   if (panels.has(id)) { panels.get(id).win.focus(); return; }
+  // Width/height were already raised to a usable minimum by the caller.
+  const width = Math.max(280, Math.round(bounds?.width || 480));
+  const height = Math.max(220, Math.round(bounds?.height || 480));
   const win = new BrowserWindow({
-    width: bounds?.width || 360, height: bounds?.height || 480,
+    width, height,
     x: bounds?.left, y: bounds?.top,
+    minWidth: 280, minHeight: 220,
     title: `${PANEL_TITLES[id] || id} - LoomWeave`,
     icon: path.join(__dirname, '..', 'build', 'icon.ico'),
     backgroundColor: '#0a0a0a',
@@ -378,25 +413,48 @@ function createPanelWindow(id, bounds) {
   attachConsoleLogging(win.webContents, 'panel:' + id);
   panels.set(id, { win, id });
   // Tell the main window the panel is live (it hides its docked copy).
-  relayToMain('panel:' + id, { type: 'opened' });
+  relayToMain(id, { type: 'opened' });
   // Dragging the panel back over its dock: highlight the zone live and
-  // re-attach when the drag ends inside it.
-  let inZone = false;
-  const checkZone = () => {
+  // re-attach when the drag ends inside it. The zone is only consulted after
+  // the window has actually been dragged by the user: a freshly created panel
+  // may legitimately open overlapping its own dock, and that must not count
+  // as a drop. Dragging is detected by the pointer travelling with the title
+  // strip (we see 'moved' events while a key/mouse button is held); we simply
+  // require the window to have left the zone at least once before a settle
+  // inside it counts as a dock.
+  let inZone = false, leftZone = false;
+  const zoneHit = () => {
     const z = dockZoneFor(id);
-    if (!z) return;
+    if (!z) return false;
     const [wx, wy] = xy(win.getPosition()), [ww, whh] = wh(win.getSize());
     const cx = wx + ww / 2, cy = wy + whh / 2;
-    const nowIn = cx >= z.x && cx <= z.x + z.w && cy >= z.y && cy <= z.y + z.h;
-    if (nowIn !== inZone) { inZone = nowIn; relayToMain('panel:' + id, { type: 'dock-preview', active: inZone }); win.setBackgroundColor(inZone ? '#2a2a2a' : '#0a0a0a'); }
+    return cx >= z.x && cx <= z.x + z.w && cy >= z.y && cy <= z.y + z.h;
   };
+  const checkZone = () => {
+    const nowIn = zoneHit();
+    if (!nowIn) leftZone = true;
+    if (nowIn !== inZone) {
+      inZone = nowIn;
+      relayToMain(id, { type: 'dock-preview', active: inZone });
+      win.setBackgroundColor(inZone ? '#2a2a2a' : '#0a0a0a');
+    }
+  };
+  // Seed the flags from the opening position so a panel that is dragged
+  // straight into its zone (without ever firing a move while outside it)
+  // still counts as a drop. nudgeOutOfDock parks panels outside the zone, so
+  // leftZone is normally true from the start.
+  leftZone = !zoneHit();
+  win.on('moved', checkZone);
   win.on('move', checkZone);
-  // Electron has no "move end"; a short settle after the last move is it.
+  // Electron has no "move end"; a settle after the last move is it. Only a
+  // window that was dragged out of the zone and then brought back docks.
   let settle = null;
-  win.on('move', () => { clearTimeout(settle); settle = setTimeout(() => {
-    if (inZone) { relayToMain('panel:' + id, { type: 'docked' }); closePanel(id); }
-  }, 180); });
-  win.on('closed', () => { panels.delete(id); relayToMain('panel:' + id, { type: 'closed' }); });
+  const onSettle = () => { clearTimeout(settle); settle = setTimeout(() => {
+    if (inZone && leftZone) { clearTimeout(settle); settle = null; relayToMain(id, { type: 'docked' }); closePanel(id); }
+  }, 350); };
+  win.on('moved', onSettle);
+  win.on('move', onSettle);
+  win.on('closed', () => { clearTimeout(settle); panels.delete(id); relayToMain(id, { type: 'closed' }); });
   win.loadFile(path.join(__dirname, '..', 'public', 'index.html'), { query: { panel: id } });
 }
 
@@ -416,9 +474,15 @@ ipcMain.on('panel:msg', (e, to, msg) => {
   }
   relayToPanel(to, msg);
 });
-ipcHandle('panel:open', (id, bounds) => { createPanelWindow(String(id), bounds); return true; });
+ipcHandle('panel:open', (id, bounds) => { const b = nudgeOutOfDock(String(id), bounds); createPanelWindow(String(id), { ...(b || {}), width: Math.max(360, Math.round(b?.width || 480)), height: Math.max(320, Math.round(b?.height || 480)) }); return true; });
 ipcHandle('panel:close', (id) => { closePanel(String(id)); return true; });
 ipcHandle('panel:focus', (id) => { panels.get(String(id))?.win.focus(); return true; });
+// Test hook: move a panel window programmatically (CDP cannot drive OS window
+// bounds in Electron), so the drag-to-dock path can be exercised end to end.
+ipcMain.handle('panel:setBounds', (e, id, b) => {
+  const p = panels.get(String(id)); if (!p || !b) return false;
+  try { p.win.setBounds({ x: Math.round(b.x), y: Math.round(b.y), width: Math.round(b.width), height: Math.round(b.height) }); return true; } catch { return false; }
+});
 // ipcHandle strips the event; the sender is what identifies the window.
 ipcMain.handle('window:position', (e) => {
   const w = BrowserWindow.fromWebContents(e.sender);

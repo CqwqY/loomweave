@@ -42,10 +42,22 @@ function render(size) {
   const scale = (size - pad * 2) / 20;   // 20 = mark width (-10..10)
   const cx = size / 2, cy = size / 2;
   const half = STROKE / 2;
+  // Rounded-rectangle background: corner radius scales with the icon so the
+  // 16px frame stays legible (about 22% of the side). Coverage is the
+  // fraction of the pixel inside the rounded rect, applied to alpha so the
+  // corners are transparent on whatever surface Windows composites the icon.
+  const radius = size * 0.22;
+  const rampPx = 1;
+  const edgeW = 1.5;         // device pixels; a hairline so the icon reads on dark taskbars
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const mx = (x + 0.5 - cx) / scale;
       const my = (y + 0.5 - cy) / scale;
+      // Signed distance to the rounded rect centred on the icon.
+      const qx = Math.abs(x + 0.5 - cx) - (size / 2 - radius), qy = Math.abs(y + 0.5 - cy) - (size / 2 - radius);
+      const dRR = Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - radius;
+      const covBG = Math.max(0, Math.min(1, (rampPx - dRR) / rampPx));
+      const edge = dRR > -edgeW;   // inside the outermost ring = edge
       const dA = distPath(mx, my, A);
       const dB = distPath(mx, my, B);
       // Anti-alias with a 1px ramp in device pixels.
@@ -53,11 +65,12 @@ function render(size) {
       const covA = Math.max(0, Math.min(1, (half + ramp - dA) / ramp));
       const covB = Math.max(0, Math.min(1, (half + ramp - dB) / ramp));
       // Composite: under thread first (dim), over thread on top (full).
-      let r = BG[0], g = BG[1], b = BG[2];
+      const base = edge ? [38, 38, 38] : BG;
+      let r = base[0], g = base[1], b = base[2];
       r += (FG_DIM[0] - r) * covB; g += (FG_DIM[1] - g) * covB; b += (FG_DIM[2] - b) * covB;
       r += (FG[0] - r) * covA; g += (FG[1] - g) * covA; b += (FG[2] - b) * covA;
       const i = (y * size + x) * 4;
-      px[i] = Math.round(b); px[i + 1] = Math.round(g); px[i + 2] = Math.round(r); px[i + 3] = 255;
+      px[i] = Math.round(b); px[i + 1] = Math.round(g); px[i + 2] = Math.round(r); px[i + 3] = Math.round(255 * covBG);
     }
   }
   return { size, pixels: px };
@@ -90,7 +103,15 @@ function buildIco(frames) {
     // BMP rows are bottom-up.
     const row = size * 4;
     for (let y = 0; y < size; y++) Buffer.from(pixels.buffer, (size - 1 - y) * row, row).copy(bmp, y * row);
-    const mask = Buffer.alloc(maskSize, 0);  // all zeros = fully opaque (alpha does the work)
+    // AND mask: 1 = transparent for renderers that ignore the alpha channel.
+    // Mirror the rounded corners (alpha < 128) so they drop out everywhere.
+    const mask = Buffer.alloc(maskSize, 0);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const a = pixels[((size - 1 - y) * size + x) * 4 + 3];
+        if (a < 128) { const byte = y * maskRowBytes + (x >> 3); mask[byte] |= 0x80 >> (x & 7); }
+      }
+    }
     const frame = Buffer.concat([h, bmp, mask]);
     dir.push({ size: size === 256 ? 0 : size, offset, dataSize });
     parts.push(frame);

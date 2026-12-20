@@ -60,6 +60,7 @@ contextBridge.exposeInMainWorld('loomweave', {
   panelOpen: (id, bounds) => ipcRenderer.invoke('panel:open', id, bounds),
   panelClose: (id) => ipcRenderer.invoke('panel:close', id),
   panelFocus: (id) => ipcRenderer.invoke('panel:focus', id),
+  panelSetBounds: (id, b) => ipcRenderer.invoke('panel:setBounds', id, b),
   panelSend: (to, msg) => ipcRenderer.send('panel:msg', to, msg),
   onPanelMsg: (fn) => { const h = (_e, from, msg) => fn(from, msg); ipcRenderer.on('panel:msg', h); return () => ipcRenderer.removeListener('panel:msg', h); },
   // Main window's screen position (for placing a torn-out panel near its dock).
