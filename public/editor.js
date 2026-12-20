@@ -3015,9 +3015,45 @@ function ensureCodeCanvas() {
     },
     onDrill: (n) => drillIntoFunction(n.id),
     onBack: () => backToFunctions(),
-    onEdit: (node, value, span) => applyCodeGraphEdit(node, value, span)
+    onEdit: (node, value, span) => applyCodeGraphEdit(node, value, span),
+    onContext: (node, x, y) => showCodeGraphMenu(node, x, y)
   });
   return codeCanvas;
+}
+
+// Right-click menu on a code-graph node: jump to the line in the source,
+// drill into a function / callback, copy the name. Fixed-position so it
+// works wherever the canvas is panned.
+let cgMenuEl = null;
+function hideCodeGraphMenu() {
+  if (cgMenuEl) { cgMenuEl.remove(); cgMenuEl = null; }
+  document.removeEventListener('pointerdown', cgMenuOutside, true);
+}
+function cgMenuOutside(e) { if (cgMenuEl && !cgMenuEl.contains(e.target)) hideCodeGraphMenu(); }
+function showCodeGraphMenu(node, x, y) {
+  hideCodeGraphMenu();
+  if (!node) return;
+  const m = document.createElement('div');
+  m.className = 'graph-menu cg-menu';
+  const file = codeGraph.file || activeTab;
+  const add = (label, fn, hint) => {
+    const b = newEl('button', '', label);
+    if (hint) { const h = newEl('span', 'gm-type', hint); b.appendChild(h); }
+    b.onclick = () => { hideCodeGraphMenu(); fn(); };
+    m.appendChild(b);
+  };
+  add('跳到代码', () => jumpToCodeLine(node.line, file), 'L' + (node.line || '?'));
+  const drillId = node.kind === 'function' ? node.id : (node.callbacks?.[0]?.name || null);
+  if (drillId) add(node.kind === 'function' ? `进入 ${node.reading || node.name}` : '进入回调', () => drillIntoFunction(drillId));
+  if (node.kind === 'top' && node.callbacks?.length) for (const c of node.callbacks) add(`  当 ${c.trigger || '回调'}`, () => drillIntoFunction(c.name), 'L' + (c.line || '?'));
+  if (node.name) add('复制名称', () => { navigator.clipboard?.writeText(node.name); toast('已复制 ' + node.name); });
+  document.body.appendChild(m);
+  // Keep inside the window.
+  const r = m.getBoundingClientRect();
+  m.style.left = Math.min(x, window.innerWidth - r.width - 8) + 'px';
+  m.style.top = Math.min(y, window.innerHeight - r.height - 8) + 'px';
+  cgMenuEl = m;
+  document.addEventListener('pointerdown', cgMenuOutside, true);
 }
 
 // Two-way sync: a graph edit is applied to the exact source span the graph
@@ -3162,8 +3198,11 @@ function loadCodeGraph() {
     return;
   }
   const wasFn = codeGraph.fnId;
-  const prevMode = codeGraph.mode;
   const src = t.text;
+  // Entering a function (or switching to another one) starts with the
+  // whole body on screen; a plain refresh keeps the user's pan / zoom.
+  const entering = !!codeGraph.fitNext;
+  codeGraph.fitNext = false;
   codeGraph.src = src;
   codeGraph.file = activeTab;
   try {
@@ -3172,13 +3211,14 @@ function loadCodeGraph() {
       if (fn) {
         codeGraph.data = buildStatementGraph(src, fn, { lex: projectLexicon() });
         cc.setData(codeGraph.data, 'statements');
-        if (prevMode !== 'statements') cc.fit();
+        if (entering) cc.fit();
         return renderGraphCrumb();
       }
       codeGraph.mode = 'functions';
     }
     codeGraph.data = buildFunctionGraph(src, { lex: projectLexicon() });
     cc.setData(codeGraph.data, 'functions');
+    if (entering) cc.fit();
   } catch (err) {
     log('代码解析失败: ' + err.message, 'err');
     codeGraph.data = { nodes: [], edges: [] };
@@ -3200,12 +3240,14 @@ function drillIntoFunction(id) {
   if (!codeGraph.mode || codeGraph.mode !== 'statements') codeGraph.returnView = { ...(codeCanvas?.view || {}) };
   codeGraph.mode = 'statements';
   codeGraph.fnId = id;
+  codeGraph.fitNext = true;
   loadCodeGraph();
   const node = codeGraph.data.nodes.find((n) => n.id === id);
   if (node) jumpToCodeLine(node.line);
 }
 
 function backToFunctions() {
+  hideCodeGraphMenu();
   codeGraph.mode = 'functions';
   codeGraph.fnId = null;
   loadCodeGraph();

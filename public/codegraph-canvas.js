@@ -46,7 +46,7 @@ function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').
 // `container` is the id of the compound statement whose body this sits in.
 
 export class CodeGraphCanvas {
-  constructor(root, { onSelect = null, onDrill = null, onBack = null, onEdit = null, highlight = null } = {}) {
+  constructor(root, { onSelect = null, onDrill = null, onBack = null, onEdit = null, highlight = null, onContext = null } = {}) {
     this.root = root;
     this.gEdges = root.querySelector('#graph-edges');
     this.gNodes = root.querySelector('#graph-nodes');
@@ -54,6 +54,9 @@ export class CodeGraphCanvas {
     this.onDrill = onDrill;
     this.onBack = onBack;
     this.onEdit = onEdit;
+    // Right-click on a node: the editor shows a jump menu (to code, into
+    // the function, copy name). Receives (node, x, y) in screen coordinates.
+    this.onContext = onContext;
     // Optional syntax highlighter (text, lang) -> html; the editor injects HL.
     this.highlight = highlight || ((s) => esc(s));
     this.data = { nodes: [], edges: [] };
@@ -74,7 +77,7 @@ export class CodeGraphCanvas {
     // Boxes with inline inputs and hint lines are a few px taller than the
     // text estimate. Re-layout once from the rendered heights so siblings
     // never overlap (both levels have such boxes).
-    if (this.data.nodes.some((n) => n.slots?.length || n.callbacks?.length)) { this._remeasure(); this._relayout(); this.render(); }
+    if (this.data.nodes.some((n) => n.slots?.length || n.callbacks?.length || n.comment)) { this._remeasure(); this._relayout(); this.render(); }
   }
 
   _relayout() {
@@ -89,6 +92,13 @@ export class CodeGraphCanvas {
     for (const [id, box] of this.nodeEls) {
       const h = box.getBoundingClientRect().height / k;
       if (h > 10) this._measured.set(id, h);
+    }
+    // Comment cards are measured too (keyed c:<id>), but only when their
+    // min-height was not yet applied, so the estimate never sticks.
+    if (this.commentEls) for (const [id, card] of this.commentEls) {
+      if (card.style.minHeight) continue;
+      const h = card.getBoundingClientRect().height / k;
+      if (h > 10) this._measured.set('c:' + id, h);
     }
   }
 
@@ -124,6 +134,15 @@ export class CodeGraphCanvas {
       return out;
     };
     const pos = new Map();
+    this._commentCards = new Map();
+    // Comment card above a node at (x, y): reserves its height and returns
+    // the y where the node itself starts.
+    const withComment = (n, x, y, w) => {
+      const ch = this._commentH(n, w);
+      if (!ch) return y;
+      this._commentCards.set(n.id, { x, y, w, h: ch, text: n.comment, target: n.id });
+      return y + ch + 6;
+    };
 
     // Left column: top-level statements in source order.
     let y = hasEntry ? ENTRY_H : 0;
@@ -135,8 +154,9 @@ export class CodeGraphCanvas {
       const cbRows = (n.callbacks || []).length;
       const est = HEAD_H + Math.max(0, lines.length - 1) * ROW_H + condRows * 16 + cbRows * ROW_H + 10;
       const h = this._measured?.get(n.id) || est;
-      pos.set(n.id, { x: 0, y, w: TOP_W, h, lines, headerH: HEAD_H, callbacks: n.callbacks || [], cbIndent: CB_INDENT, kind: 'top' });
-      y += h + LINE_GAP;
+      const ny = withComment(n, 0, y, TOP_W);
+      pos.set(n.id, { x: 0, y: ny, w: TOP_W, h, lines, headerH: HEAD_H, callbacks: n.callbacks || [], cbIndent: CB_INDENT, kind: 'top' });
+      y = ny + h + LINE_GAP;
     }
     const leftH = y;
 
@@ -159,22 +179,26 @@ export class CodeGraphCanvas {
     let x = TOP_W + GAP;
     let cy = 0;
     // Functions with a top-level caller keep their anchor; those without
-    // stack under the module body.
+    // stack under the module body. A comment card sits above each box and
+    // counts towards its footprint so nothing overlaps it.
     const anchored = fns.filter((f) => wantY.get(f.id).anchor && byId.get(wantY.get(f.id).anchor)?.kind === 'top');
     const loose = fns.filter((f) => !anchored.includes(f));
     const placed = [];
     for (const f of anchored) {
       const w = wantY.get(f.id);
       let fy = w.y;
-      for (const p of placed) if (fy < p.y + p.h + LINE_GAP && fy + w.h + LINE_GAP > p.y) fy = p.y + p.h + LINE_GAP;
-      pos.set(f.id, { x, y: fy, w: FN_W, h: w.h, kind: 'function' });
+      const ch = this._commentH(f, FN_W);
+      for (const p of placed) if (fy < p.y + p.h + LINE_GAP && fy + w.h + ch + 6 + LINE_GAP > p.y) fy = p.y + p.h + LINE_GAP;
+      const ny = withComment(f, x, fy, FN_W);
+      pos.set(f.id, { x, y: ny, w: FN_W, h: w.h, kind: 'function' });
       placed.push(pos.get(f.id));
     }
     cy = Math.max(leftH, ...placed.map((p) => p.y + p.h + LINE_GAP), 0);
     for (const f of loose) {
       const w = wantY.get(f.id);
-      pos.set(f.id, { x, y: cy, w: FN_W, h: w.h, kind: 'function' });
-      cy += w.h + LINE_GAP;
+      const ny = withComment(f, x, cy, FN_W);
+      pos.set(f.id, { x, y: ny, w: FN_W, h: w.h, kind: 'function' });
+      cy = ny + w.h + LINE_GAP;
     }
     this._pos = pos;
     this._edges = edges.filter((e) => pos.has(e.from) && pos.has(e.to));
@@ -245,16 +269,23 @@ export class CodeGraphCanvas {
     // Place a statement and everything nested inside it.
     const pos = new Map();
     const claimed = new Set();
+    this._commentCards = new Map();
     const place = (n, x, y, depth) => {
       const m = measure(n, depth);
       // Each nesting level narrows the box so the containment is visible on
       // the right edge too, not only through the left indent.
       const w = NODE_W_MAX - RAIL * depth * 2;
-      const p = { x, y, w, h: m.h, depth, headerH: HEAD_H, lines: m.lines, container: isCompound(n), rail: RAIL, arms: [], kidIds: [] };
+      // The comment above the statement is its own card sitting right above
+      // the box (as in the source), linked by a short vertical tick.
+      let top = y;
+      const ch = this._commentH(n, w);
+      if (ch) { this._commentCards.set(n.id, { x, y: top, w, h: ch, text: n.comment, target: n.id }); top += ch + 6; }
+      const p = { x, y: top, w, h: m.h, depth, headerH: HEAD_H, lines: m.lines, container: isCompound(n), rail: RAIL, arms: [], kidIds: [] };
       pos.set(n.id, p);
       claimed.add(n.id);
-      if (!p.container) return p;
-      let cy = y + m.h;
+      const total = () => p.h + (top - y);
+      if (!p.container) { p.total = total(); return p; }
+      let cy = top + m.h;
       const innerX = x + RAIL;
       for (const slot of arms.get(n.id) || []) {
         // An arm is a vertical stack: its head, then everything chained by
@@ -267,11 +298,12 @@ export class CodeGraphCanvas {
           if (claimed.has(c.id)) continue;
           const cp = place(c, innerX, cy, depth + 1);
           p.kidIds.push(c.id);
-          cy += cp.h + 4;
+          cy += cp.total + 4;
         }
         p.arms.push({ label: slot.label, y: armY, h: Math.max(0, cy - armY - 4) });
       }
-      p.h = Math.max(m.h, cy - y + 4);
+      p.h = Math.max(m.h, cy - top + 4);
+      p.total = total();
       return p;
     };
 
@@ -280,14 +312,26 @@ export class CodeGraphCanvas {
     for (const n of nodes) {
       if (inArm.has(n.id)) continue;
       const p = place(n, 0, y, 0);
-      y += p.h + 6;
+      y += p.total + 6;
     }
     // Orphans (referenced by an edge but never claimed).
-    for (const n of nodes) if (!claimed.has(n.id)) { const p = place(n, 0, y, 0); y += p.h + 6; }
+    for (const n of nodes) if (!claimed.has(n.id)) { const p = place(n, 0, y, 0); y += p.total + 6; }
     this._pos = pos;
     this._stmtEdges = this.data.edges.filter((e) => byId.has(e.from) && byId.has(e.to));
     this._arms = arms;
     this._inArm = inArm;
+  }
+
+  // Height of a node's comment card at width w (0 when it has none). Wraps
+  // the text at ~7px per char; second pass trusts the rendered height.
+  _commentH(n, w) {
+    if (!n.comment) return 0;
+    const key = 'c:' + n.id;
+    if (this._measured?.has(key)) return this._measured.get(key);
+    const max = Math.max(20, Math.floor((w - 24) / 7));
+    let lines = 0;
+    for (const raw of String(n.comment).split('\n')) { lines += Math.max(1, Math.ceil(raw.length / max)); }
+    return lines * 14 + 10;
   }
 
   // Statements of one arm: the head, then `next` targets while they stay
@@ -313,6 +357,9 @@ export class CodeGraphCanvas {
     this.gNodes.textContent = '';
     this.gEdges.textContent = '';
     this.nodeEls.clear();
+    this.commentEls = new Map();
+    // Comment cards first so node boxes paint over the link tick.
+    this._renderCommentCards();
     if (this.mode === 'functions') {
       for (const n of this.data.nodes) this._renderFunctionNode(n);
       for (const e of this._edges) this._renderCallEdge(e);
@@ -321,6 +368,32 @@ export class CodeGraphCanvas {
       for (const e of this._stmtEdges) this._renderFlowEdge(e);
     }
     this._applyView();
+  }
+
+  // Source comments as stand-alone cards: one above each node that has one,
+  // same width as the node, joined by a short vertical tick. Selecting the
+  // card selects the node it documents.
+  _renderCommentCards() {
+    if (!this._commentCards) return;
+    for (const [id, c] of this._commentCards) {
+      const card = el('div', 'cgcomment', this.gNodes);
+      card.dataset.id = id;
+      card.style.left = c.x + 'px';
+      card.style.top = c.y + 'px';
+      card.style.width = c.w + 'px';
+      if (this._measured?.has('c:' + id)) card.style.minHeight = c.h + 'px';
+      el('span', 'cg-comment-mark', card, '//');
+      el('span', 'cg-comment-text', card, c.text);
+      const node = this.data.nodes.find((n) => n.id === id);
+      card.addEventListener('pointerdown', (ev) => { ev.stopPropagation(); this.select(id); });
+      card.addEventListener('dblclick', (ev) => { ev.stopPropagation(); if (node) this.onSelect?.(node); });
+      if (this.onContext) card.addEventListener('contextmenu', (ev) => { ev.preventDefault(); ev.stopPropagation(); this.select(id); this.onContext(node, ev.clientX, ev.clientY); });
+      this.commentEls = this.commentEls || new Map();
+      this.commentEls.set(id, card);
+      // Link tick from the card down to the node box.
+      const p = this._pos.get(id);
+      if (p) ns('path', { d: `M ${c.x + 14} ${c.y + c.h} L ${c.x + 14} ${p.y}`, class: 'graph-edge flow next comment-link' }, this.gEdges);
+    }
   }
 
   _renderFunctionNode(n) {
@@ -349,16 +422,8 @@ export class CodeGraphCanvas {
     const body = el('div', 'gnode-body', box);
     if (n.params && n.params.length) el('div', 'grow', body, '(' + n.params.join(', ') + ')');
     el('div', 'cg-calls', body, `${n.calledBy || 0} 处被调 / ${n.callCount || 0} 处调用`);
-    this._renderComment(body, n);
     if (n.callbacks?.length) this._renderCallbacks(box, n, n.callbacks);
     this._wireNode(box, n, () => this.onDrill?.(n));
-  }
-
-  // The source comment above a node, shown as a dim line so the graph
-  // carries the explanations the author wrote next to the code.
-  _renderComment(parent, n) {
-    if (!n.comment) return null;
-    return el('div', 'cg-comment', parent, n.comment);
   }
 
   // Callback rows under a node: the anonymous functions it registers.
@@ -396,7 +461,6 @@ export class CodeGraphCanvas {
     const code = el('code', 'cg-code', head);
     this._renderPhrase(code, n);
     el('span', 'gtag', head, 'L' + (n.line || '?'));
-    this._renderComment(box, n);
     const cbs = n.callbacks || [];
     if (cbs.length) this._renderCallbacks(box, n, cbs);
     this._wireNode(box, n, () => this.onDrill?.(cbs[0]?.name || null));
@@ -429,7 +493,6 @@ export class CodeGraphCanvas {
     const code = el('code', 'cg-code', head);
     this._renderPhrase(code, n);
     el('span', 'gtag', head, 'L' + (n.line || '?'));
-    this._renderComment(box, n);
     // Older `edits` (literal chips) are folded behind a toggle; conditions
     // are already inline in the phrase, so only literals land here.
     const lits = (n.edits || []).filter((e) => e.key !== 'condition');
@@ -501,6 +564,13 @@ export class CodeGraphCanvas {
   _wireNode(box, n, onDbl) {
     box.addEventListener('pointerdown', (ev) => { ev.stopPropagation(); this.select(n.id); });
     box.addEventListener('dblclick', (ev) => { ev.stopPropagation(); onDbl(); });
+    if (this.onContext) {
+      box.addEventListener('contextmenu', (ev) => {
+        ev.preventDefault(); ev.stopPropagation();
+        this.select(n.id);
+        this.onContext(n, ev.clientX, ev.clientY);
+      });
+    }
     this.nodeEls.set(n.id, box);
   }
 
