@@ -619,7 +619,7 @@ function renderInspector() {
   const name = document.createElement('input');
   name.type = 'text';
   name.value = e.name;
-  name.addEventListener('change', () => { e.name = name.value; renderTree(); });
+  name.addEventListener('change', () => { doc.renameEntity(e.id, name.value); renderTree(); });
   const eid = document.createElement('span');
   eid.className = 'insp-id';
   eid.textContent = e.live ? `${e.id} <- 项目对象 ${e.live.object}` : e.id;
@@ -698,7 +698,7 @@ function renderInspector() {
     actions.className = 'comp-actions';
     const rm = document.createElement('button');
     rm.textContent = '移除组件';
-    rm.onclick = () => { e.components.delete(c.id); renderInspector(); rebuildViews(); };
+    rm.onclick = () => { doc.removeComponent(e.id, c.id); renderInspector(); rebuildViews(); };
     actions.appendChild(rm);
     fields.appendChild(actions);
     g.appendChild(fields);
@@ -1209,6 +1209,10 @@ async function newFileAs(name) {
   await renderFiles();
   if (isTextFile(clean)) await openFile(r.value);
   log(`新建 ${r.value}`, 'ok');
+  // Undo = delete the file again; redo = recreate it with the same content.
+  const content = await lw().readFile(r.value).catch(() => null);
+  const text = content?.ok ? content.value : '';
+  doc.recordExternalStep(`新建 ${r.value}`, () => lw().deleteFile(r.value), () => lw().createFile(clean).then((c) => c?.ok && text ? lw().writeFile(r.value, text) : c));
 }
 
 async function newDir(inDir = '') {
@@ -1224,16 +1228,22 @@ async function newDirAs(name) {
   expandTo(r.value); fileState.expanded.add(r.value);
   await renderFiles();
   log(`新建文件夹 ${r.value}`, 'ok');
+  doc.recordExternalStep(`新建文件夹 ${r.value}`, () => lw().deleteFile(r.value), () => lw().createDir(clean));
 }
 
 async function removeFile(path) {
-  if (!confirm(`删除 ${path} ? 此操作不可撤销 (走系统磁盘)。`)) return;
+  if (!confirm(`删除 ${path} ? 可通过撤销恢复。`)) return;
+  // Keep the content so undo can restore the file, not just an empty one.
+  const backupRes = await lw().readFile(path).catch(() => null);
+  const backup = backupRes?.ok ? backupRes.value : null;
   const r = await lw().deleteFile(path);
   if (!r?.ok) { toast('删除失败: ' + r.error); log(`删除失败 ${path}: ${r.error}`, 'err'); return; }
   if (tabs.has(path)) await closeTab(path, { force: true });
   if (selectedFilePath === path) selectedFilePath = null;
   await renderFiles();
   log(`删除 ${path}`, 'ok');
+  // Undo = put the file back with its old content (captured before deletion).
+  doc.recordExternalStep(`删除 ${path}`, async () => { await lw().createFile(path); if (backup) await lw().writeFile(path, backup); }, () => lw().deleteFile(path));
 }
 
 async function renameFile(path) {
@@ -1245,6 +1255,7 @@ async function renameFile(path) {
   if (selectedFilePath === path) selectedFilePath = r.value;
   await renderFiles();
   log(`重命名 ${path} -> ${r.value}`, 'ok');
+  doc.recordExternalStep(`重命名 ${path} -> ${r.value}`, () => lw().renameFile(r.value, path), () => lw().renameFile(path, r.value));
 }
 
 // ---- working directory ---------------------------------------------------------------
@@ -1499,7 +1510,7 @@ function applyPanelAction(from, msg) {
   const { act, id, arg } = msg;
   if (act === 'select') { select(id); broadcastAllPanels(); return; }
   if (act === 'addComponent') { try { doc.addComponent(id, arg); renderInspector(); rebuildViews(); broadcastAllPanels(); } catch (err) { log(err.message, 'err'); } return; }
-  if (act === 'removeComponent') { const e = doc.entities.get(id); if (e) { e.components.delete(arg); renderInspector(); rebuildViews(); broadcastAllPanels(); } return; }
+  if (act === 'removeComponent') { doc.removeComponent(id, arg); renderInspector(); rebuildViews(); broadcastAllPanels(); return; }
   if (act === 'openFile') { openFile(arg); return; }
   if (act === 'toggleDir') { toggleDir(arg); broadcastPanel('files'); return; }
   if (act === 'layer') { const k = msg.arg === 'world' ? 'world' : 'ui'; state.layerVisible[k] = !!msg.value; const cb = document.getElementById(k === 'world' ? 'layer-world' : 'layer-ui'); if (cb) cb.checked = state.layerVisible[k]; rebuildViews(); return; }
@@ -1528,7 +1539,7 @@ function applyPanelAction(from, msg) {
 function applyPanelField(msg) {
   const e = doc.entities.get(msg.id);
   if (!e) return;
-  if (msg.key === 'name') { e.name = String(msg.value); renderTree(); broadcastAllPanels(); return; }
+  if (msg.key === 'name') { doc.renameEntity(e.id, msg.value); renderTree(); broadcastAllPanels(); return; }
   if (!msg.cid) {
     // transform: patch one component or the whole vector
     const key = msg.key;
@@ -1802,7 +1813,7 @@ async function syncLiveIntoDoc() {
   const ids = await liveExec('listObjects');
   if (!ids || !ids.length) { log('项目没有登记 objects（在 mountLoomWeave 里传 objects:{id:obj}）', ''); return; }
   applyingRemote = true;
-  doc.beginAction('syncLive');
+  doc.beginAction('syncLive', { silent: true });
   let added = 0, updated = 0;
   for (const oid of ids) {
     const eid = 'ent_live_' + oid.replace(/[^a-z0-9_]+/gi, '_').toLowerCase();
@@ -1867,6 +1878,9 @@ async function pickLiveNDC(nx, ny) {
 async function refreshLiveObjects() {
   if (!live.mounted) return;
   applyingRemote = true;
+  // Silent: this is the project's state arriving, not a user edit; it must
+  // not become an undo step.
+  doc.beginAction('refreshLive', { silent: true });
   for (const e of doc.entities.values()) {
     if (!e.live) continue;
     const d = await liveExec('read', e.live.object);
@@ -1875,6 +1889,7 @@ async function refreshLiveObjects() {
     if (d.rotation) doc.setTransform(e.id, 'rotation', d.rotation.map(Number), { source: 'live' });
     if (d.scale) doc.setTransform(e.id, 'scale', d.scale.map(Number), { source: 'live' });
   }
+  doc.endAction();
   applyingRemote = false;
   rebuildViews(); renderTree();
 }
@@ -1964,6 +1979,9 @@ function beginLiveDrag(eid, nx, ny, axis) {
   else plane = new THREE.Plane(n, -p.dot(n));                                         // free: camera-facing
   const hit = overlayRay(nx, ny).intersectPlane(plane, new THREE.Vector3());
   liveDrag = { eid, axis, plane, start: hit ? hit.clone() : p.clone(), origin: p.clone(), object: ent.live.object, baseBox: selBox.box.clone() };
+  // The drag itself is silent: dozens of pointermove writes must not become
+  // dozens of undo steps. endLiveDrag records the whole move as one step.
+  doc.beginAction('liveDrag', { silent: true });
   return true;
 }
 
@@ -1984,12 +2002,17 @@ function moveLiveDrag(nx, ny) {
   placeLiveGizmo(arr);
   selBox.box.copy(liveDrag.baseBox).translate(delta);
   liveExec('write', liveDrag.object, { position: arr });
+  liveDrag.last = arr;
 }
 
 function endLiveDrag() {
   if (!liveDrag) return;
   const ent = doc.entities.get(liveDrag.eid);
+  const { eid, origin, last } = liveDrag;
   liveDrag = null;
+  doc.endAction();
+  // One undo step for the whole gesture (the per-move writes were silent).
+  if (ent && last) doc.recordFieldStep(eid, 'transform', 'position', [...origin.toArray()], [...last]);
   if (ent) { log(`移动项目对象 ${ent.live.object}`, 'ok'); select(ent.id); }
 }
 
@@ -2102,7 +2125,7 @@ async function stopPreview({ silent = false } = {}) {
   // Remove the mirror entities: they are views of the project's objects and
   // have no meaning once the project is closed.
   applyingRemote = true;
-  doc.beginAction('unmirror');
+  doc.beginAction('unmirror', { silent: true });
   for (const [id, e] of [...doc.entities]) if (e.live) doc.removeEntity(id);
   doc.endAction();
   applyingRemote = false;
@@ -2369,8 +2392,23 @@ document.querySelectorAll('#gizmo-seg button').forEach((b) => {
 
 document.querySelectorAll('.view-tab').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view)));
 
-document.getElementById('btn-undo').onclick = () => { const u = doc.undoLast(); if (u) { rebuildViews(); renderTree(); select(state.selected); } };
-document.getElementById('btn-redo').onclick = () => { const u = doc.redoLast(); if (u) { rebuildViews(); renderTree(); select(state.selected); } };
+async function doUndo() {
+  const u = doc.undoLast();
+  if (!u) return false;
+  // External steps (file create/delete/rename) restore the disk first.
+  if (u.done) { await u.done; await renderFiles(); }
+  rebuildViews(); renderTree(); renderInspector(); select(state.selected); broadcastAllPanels();
+  return true;
+}
+async function doRedo() {
+  const u = doc.redoLast();
+  if (!u) return false;
+  if (u.done) { await u.done; await renderFiles(); }
+  rebuildViews(); renderTree(); renderInspector(); select(state.selected); broadcastAllPanels();
+  return true;
+}
+document.getElementById('btn-undo').onclick = doUndo;
+document.getElementById('btn-redo').onclick = doRedo;
 
 document.getElementById('btn-add-entity').onclick = () => {
   doc.beginAction('addEntity');
@@ -2437,6 +2475,10 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'F5') { e.preventDefault(); document.getElementById('btn-preview-browser').click(); return; }
   if (e.key === 'F2' && !inEditor && selectedFilePath) { renameFile(selectedFilePath); return; }
   if (mod && k === 's') { if (inEditor) return; e.preventDefault(); saveActiveTab(); return; }
+  // Scene undo/redo. Inside a text field the browser's own text undo applies,
+  // so only bind the document history when the focus is elsewhere.
+  if (mod && !e.shiftKey && k === 'z') { if (inEditor) return; e.preventDefault(); doUndo(); return; }
+  if ((mod && k === 'y') || (mod && e.shiftKey && k === 'z')) { if (inEditor) return; e.preventDefault(); doRedo(); return; }
   if (mod && k === 'w') { e.preventDefault(); if (activeTab) closeTab(activeTab); return; }
   if (inEditor) return;
   const map = { w: 'translate', e: 'rotate', r: 'scale', t: 'rect' };

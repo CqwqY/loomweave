@@ -54,6 +54,7 @@ export class SceneDocument {
     this.listeners = new Set();
     this.revision = 0;
     this._explicitAction = false;
+    this._silentAction = false;
   }
 
   subscribe(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
@@ -120,6 +121,35 @@ export class SceneDocument {
     this._pushUndo({ type: 'addComponent', entityId, componentId: id });
     this._emit({ type: 'addComponent', entityId, componentId: id });
     return e.components.get(id);
+  }
+
+  // Remove one component. Undoable as its own step (the component object is
+  // parked in the graveyard so redo can bring the very same object back).
+  removeComponent(entityId, componentId) {
+    const e = this.entities.get(entityId);
+    const c = e?.components.get(componentId);
+    if (!e || !c) return false;
+    // Park the live component object so undo/redo restore the very same object
+    // (suggestions and all), not a reconstructed copy.
+    this._graveyard.set(componentId, c);
+    e.components.delete(componentId);
+    this._pushUndo({ type: 'removeComponent', entityId, componentId });
+    this._emit({ type: 'removeComponent', entityId, componentId });
+    return true;
+  }
+
+  // Rename an entity. The editor used to write e.name directly, which left
+  // renames outside the undo stack; every rename now goes through here.
+  renameEntity(entityId, name) {
+    const e = this.entities.get(entityId);
+    if (!e) return false;
+    const next = String(name ?? '');
+    if (e.name === next) return false;
+    const prev = e.name;
+    e.name = next;
+    this._pushUndo({ type: 'renameEntity', entityId, prev, value: next });
+    this._emit({ type: 'renameEntity', entityId, value: next, prev });
+    return true;
   }
 
   setField(entityId, componentId, path, value, { source = 'human', pending = false } = {}) {
@@ -209,6 +239,29 @@ export class SceneDocument {
     return this.setField(entityId, 'transform', path, value, opts);
   }
 
+  // Record an editor-side operation (file create / delete / rename on disk,
+  // which live outside the scene document) as one undo step. `invert` and
+  // `replay` are async functions the editor supplies; they are invoked by
+  // undoLast / redoLast through the 'external' entry type.
+  async recordExternalStep(label, invert, replay) {
+    if (typeof invert !== 'function' || typeof replay !== 'function') return false;
+    this._pushUndo({ type: 'external', label, invert, replay });
+    this._emit({ type: 'externalStep', label });
+    return true;
+  }
+
+  // Record a field change that was already applied silently (e.g. the net
+  // result of a gizmo drag) as ONE undo step. The live value is assumed to
+  // already equal `value`; only the history entry is written.
+  recordFieldStep(entityId, componentId, path, prev, value, source = 'human') {
+    const e = this.entities.get(entityId);
+    if (!e) return false;
+    if (prev.length === value.length && prev.every((v, i) => v === value[i])) return false;
+    this._pushUndo({ type: 'setField', entityId, componentId, path, prev: Array.isArray(prev) ? [...prev] : prev, value: Array.isArray(value) ? [...value] : value, source });
+    this._emit({ type: 'setField', entityId, componentId, path, value, prev, source });
+    return true;
+  }
+
   // AI proposes a batch of node descriptions; they land as pending and are
   // invisible to the viewport until a human accepts them. The batch is
   // atomic: if any node fails, nothing from the batch stays behind.
@@ -271,6 +324,10 @@ export class SceneDocument {
   // in progress (beginAction .. undoLast/redoLast). Inside an explicit action,
   // every entry joins the same undo step.
   _pushUndo(entry) {
+    // A silent action mirrors external state (the running project) rather
+    // than recording a user decision; its entries must not reach the stacks,
+    // otherwise Ctrl+Z would "un-mirror" a live object.
+    if (this._silentAction) return;
     if (!this._explicitAction) {
       this.undo.push({ type: 'actionStart' });
       this.redo.length = 0;
@@ -305,7 +362,10 @@ export class SceneDocument {
   // same grouping with `actionStart` markers so redo replays a whole action.
   // Open an explicit multi-entry action. Every mutation until endAction()
   // joins the same undo step. Must be paired with endAction().
-  beginAction(label = '') {
+  // `silent` records nothing at all (used while mirroring the running
+  // project: that is state arriving from outside, not a user action).
+  beginAction(label = '', { silent = false } = {}) {
+    if (silent) { this._silentAction = true; return; }
     this.undo.push({ type: 'actionStart', label });
     this.redo.length = 0;
     this._explicitAction = true;
@@ -314,15 +374,19 @@ export class SceneDocument {
   // Close an explicit action. Further mutations open their own undo step.
   endAction() {
     this._explicitAction = false;
+    this._silentAction = false;
   }
 
   undoLast() {
     this._explicitAction = false;
+    this._silentAction = false;
     const group = [];
+    const pending = [];
     while (this.undo.length) {
       const entry = this.undo.pop();
       if (entry.type === 'actionStart') break;
-      this._invert(entry);
+      const r = this._invert(entry);
+      if (r && typeof r.then === 'function') pending.push(r);
       group.push(entry);
     }
     if (!group.length) return null;
@@ -330,17 +394,22 @@ export class SceneDocument {
     // as-is replays the entries in their original chronological order.
     this.redo.push({ type: 'actionStart' }, ...group);
     this._emit({ type: 'undo', entries: group });
-    return group;
+    // External (disk) steps invert asynchronously; expose a promise the
+    // editor awaits before re-rendering.
+    return pending.length ? Object.assign(group, { done: Promise.all(pending) }) : group;
   }
 
   redoLast() {
     this._explicitAction = false;
+    this._silentAction = false;
     if (!this.redo.length) return null;
     const group = [];
+    const pending = [];
     while (this.redo.length) {
       const entry = this.redo.pop();
       if (entry.type === 'actionStart') break;
-      this._replay(entry);
+      const r = this._replay(entry);
+      if (r && typeof r.then === 'function') pending.push(r);
       group.push(entry);
     }
     if (!group.length) return null;
@@ -348,7 +417,7 @@ export class SceneDocument {
     // in reverse chronological order again.
     this.undo.push({ type: 'actionStart' }, ...group);
     this._emit({ type: 'redo', entries: group });
-    return group;
+    return pending.length ? Object.assign(group, { done: Promise.all(pending) }) : group;
   }
 
   _bag(entityId, componentId, create = false) {
@@ -411,6 +480,19 @@ export class SceneDocument {
         if (e) { this._graveyard.set(entry.componentId, e.components.get(entry.componentId)); e.components.delete(entry.componentId); }
         break;
       }
+      case 'removeComponent': {
+        const e = this.entities.get(entry.entityId);
+        const c = this._graveyard.get(entry.componentId);
+        if (e && c) e.components.set(c.id, c);
+        break;
+      }
+      case 'renameEntity': {
+        const e = this.entities.get(entry.entityId);
+        if (e) e.name = entry.prev;
+        break;
+      }
+      case 'external':
+        return Promise.resolve(entry.invert());
       case 'acceptPending': {
         const e = this.entities.get(entry.entityId);
         if (!e) break;
@@ -461,6 +543,18 @@ export class SceneDocument {
         if (e && c) e.components.set(c.id, c);
         break;
       }
+      case 'removeComponent': {
+        const e = this.entities.get(entry.entityId);
+        if (e) { this._graveyard.set(entry.componentId, e.components.get(entry.componentId)); e.components.delete(entry.componentId); }
+        break;
+      }
+      case 'renameEntity': {
+        const e = this.entities.get(entry.entityId);
+        if (e) e.name = entry.value;
+        break;
+      }
+      case 'external':
+        return Promise.resolve(entry.replay());
       case 'acceptPending': {
         const e = this.entities.get(entry.entityId);
         if (e && entry.wasPending) e.pending = false;

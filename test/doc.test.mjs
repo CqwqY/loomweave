@@ -463,5 +463,91 @@ test('exportCode handles a Light-only node and excludes the UI layer', () => {
   assert.doesNotMatch(src, /AmbientLight/);
 });
 
+test('removeComponent is one undo step and redo restores the same object', () => {
+  const d = new SceneDocument();
+  const e = d.addEntity({ name: 'A' });
+  const c = d.addComponent(e.id, 'Light', { intensity: 3 });
+  const depth0 = d.undo.length;
+  assert.equal(d.removeComponent(e.id, c.id), true);
+  assert.equal(e.components.has(c.id), false);
+  assert.ok(d.undo.length > depth0, 'remove pushed an undo entry');
+  d.undoLast();
+  assert.equal(e.components.get(c.id), c, 'undo restores the very same component object');
+  assert.equal(e.components.get(c.id).fields.intensity, 3);
+  d.redoLast();
+  assert.equal(e.components.has(c.id), false, 'redo removes it again');
+});
+
+test('renameEntity is undoable; identical rename records nothing', () => {
+  const d = new SceneDocument();
+  const e = d.addEntity({ name: 'A' });
+  const depth0 = d.undo.length;
+  assert.equal(d.renameEntity(e.id, 'A'), false, 'same name is a no-op');
+  assert.equal(d.undo.length, depth0);
+  assert.equal(d.renameEntity(e.id, 'B'), true);
+  assert.equal(e.name, 'B');
+  d.undoLast();
+  assert.equal(e.name, 'A');
+  d.redoLast();
+  assert.equal(e.name, 'B');
+});
+
+test('a silent action leaves the undo stack untouched', () => {
+  const d = new SceneDocument();
+  const e = d.addEntity({ name: 'A' });
+  const depth0 = d.undo.length;
+  d.beginAction('mirror', { silent: true });
+  d.setTransform(e.id, 'position', [1, 2, 3], { source: 'live' });
+  const e2 = d.addEntity({ name: 'Mirrored' });
+  d.removeEntity(e2.id);
+  d.endAction();
+  assert.equal(d.undo.length, depth0, 'silent action pushed nothing');
+  assert.deepEqual(e.transform.position, [1, 2, 3], 'values still applied');
+  // Undo after a silent action undoes the previous *user* step, not the mirror.
+  const u = d.undoLast();
+  assert.ok(u && u.some((x) => x.type === 'addEntity' && x.id === e.id));
+  d.undoLast(); // may be null / earlier step; just ensure no throw
+});
+
+test('recordFieldStep records a pre-applied change as one step', () => {
+  const d = new SceneDocument();
+  const e = d.addEntity({ name: 'A' });
+  const depth0 = d.undo.length;
+  e.transform.position = [5, 0, 0];           // applied silently by a drag
+  assert.equal(d.recordFieldStep(e.id, 'transform', 'position', [0, 0, 0], [5, 0, 0]), true);
+  assert.equal(d.undo.length, depth0 + 2, 'one marker + one entry');
+  assert.equal(d.recordFieldStep(e.id, 'transform', 'position', [5, 0, 0], [5, 0, 0]), false, 'no-op records nothing');
+  d.undoLast();
+  assert.deepEqual(e.transform.position, [0, 0, 0]);
+  d.redoLast();
+  assert.deepEqual(e.transform.position, [5, 0, 0]);
+});
+
+test('external steps (disk ops) run their invert/replay and expose done', async () => {
+  const d = new SceneDocument();
+  const log = [];
+  await d.recordExternalStep('create a.js',
+    async () => { log.push('invert'); },
+    async () => { log.push('replay'); });
+  const u = d.undoLast();
+  assert.ok(u, 'group returned');
+  assert.ok(u.done, 'async step exposes a promise');
+  await u.done;
+  assert.deepEqual(log, ['invert']);
+  const r = d.redoLast();
+  await r.done;
+  assert.deepEqual(log, ['invert', 'replay']);
+  // Mixed group: a scene edit and an external step undo together.
+  const e = d.addEntity({ name: 'X' });
+  await d.recordExternalStep('rename', async () => { log.push('inv2'); }, async () => {});
+  d.undoLast().done && null;
+  const g = d.undoLast();
+  assert.ok(g.some((x) => x.type === 'addEntity'));
+  assert.ok(g.some((x) => x.type === 'external'));
+  await g.done;
+  assert.ok(log.includes('inv2'));
+  assert.equal(d.entities.has(e.id), false);
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
