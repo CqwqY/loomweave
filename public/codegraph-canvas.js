@@ -1,12 +1,28 @@
-// Read-only canvas for code-derived graphs (function level, drill-down to
-// statement level). Layout is deterministic from source line numbers: the
-// graph is a map of the code, not a freely-editable diagram. Selecting a node
-// reports { node, line } so the editor can jump to the matching source line.
+// Canvas for code-derived graphs.
+//
+// Function level: a layered call graph (callers left, callees right).
+// callees right); edges are bezier curves labelled with the callee name. The
+// layout is deterministic from the source, nodes cannot be dragged around
+// freely, but the whole canvas pans (drag / wheel) and zooms (ctrl+wheel).
+//
+// Statement level: a structured flow view, not a free node graph. Statements
+// stack vertically in source order, nested statements indent inside a C-shaped
+// container for their if / loop / switch / try header, and the container's
+// left rail carries the branch labels (true / false, body / exit). This reads
+// like the code it came from, which is the point: the graph is a map of the
+// code, not a second diagram to decode.
+//
+// Both levels: clicking a node selects it (the editor jumps to the line);
+// double-click drills into a function or opens an inline editor for the
+// node's editable spans (condition, numeric and string literals).
 
-const NODE_W = 220;
-const ROW_H = 20;
-const HEAD_H = 30;
-const LINE_GAP = 12;
+const NODE_W = 240;
+const HEAD_H = 28;
+const ROW_H = 18;
+const LINE_GAP = 10;
+const RAIL = 30;            // width of the branch-label rail on a container
+const PAD_X = 14;
+const CODE_FONT = '12px Consolas, "Courier New", monospace';
 
 function el(tag, cls, parent, text) {
   const n = document.createElement(tag);
@@ -21,9 +37,13 @@ function ns(tag, attrs, parent) {
   if (parent) parent.appendChild(n);
   return n;
 }
+function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+// Statement layout entry: { node, depth, x, y, w, h, children[], container }
+// `container` is the id of the compound statement whose body this sits in.
 
 export class CodeGraphCanvas {
-  constructor(root, { onSelect = null, onDrill = null, onBack = null, onEdit = null } = {}) {
+  constructor(root, { onSelect = null, onDrill = null, onBack = null, onEdit = null, highlight = null } = {}) {
     this.root = root;
     this.gEdges = root.querySelector('#graph-edges');
     this.gNodes = root.querySelector('#graph-nodes');
@@ -31,9 +51,12 @@ export class CodeGraphCanvas {
     this.onDrill = onDrill;
     this.onBack = onBack;
     this.onEdit = onEdit;
+    // Optional syntax highlighter (text, lang) -> html; the editor injects HL.
+    this.highlight = highlight || ((s) => esc(s));
     this.data = { nodes: [], edges: [] };
+    this.mode = 'functions';
     this.selected = null;
-    this.pan = { x: 40, y: 30 };
+    this.view = { x: 40, y: 24, scale: 1 };
     this.nodeEls = new Map();
     this._bind();
   }
@@ -41,128 +64,448 @@ export class CodeGraphCanvas {
   setData(data, mode) {
     this.data = data || { nodes: [], edges: [] };
     this.mode = mode;
-    // Deterministic layout: source order vertically, one column.
-    const sorted = [...this.data.nodes].sort((a, b) => (a.line || 0) - (b.line || 0));
-    const pos = new Map();
-    let y = 0;
-    for (const n of sorted) {
-      pos.set(n.id, { x: 0, y });
-      y += this._nodeHeight(n) + LINE_GAP;
-    }
-    this._pos = pos;
     this.selected = null;
+    if (mode === 'functions') this._layoutFunctions();
+    else this._layoutStatements();
     this.render();
   }
 
-  _nodeHeight(n) {
-    const rows = this.mode === 'functions' ? 1 + (n.params?.length ? 1 : 0) : 1;
-    return HEAD_H + rows * ROW_H + 10;
+  // ---- function level: layered by call depth ----------------------------
+
+  _layoutFunctions() {
+    const nodes = this.data.nodes;
+    const edges = this.data.edges;
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    // Depth = longest path from a root (a function nobody calls). Callees sit
+    // to the right of their callers so the eye follows call direction.
+    const depth = new Map(nodes.map((n) => [n.id, 0]));
+    const calledBy = new Map(nodes.map((n) => [n.id, []]));
+    for (const e of edges) if (byId.has(e.from) && byId.has(e.to)) calledBy.get(e.to).push(e.from);
+    // Topological relaxation (bounded; cycles in call graphs are legal).
+    for (let pass = 0; pass < nodes.length; pass++) {
+      let changed = false;
+      for (const n of nodes) {
+        let d = 0;
+        for (const from of calledBy.get(n.id)) d = Math.max(d, (depth.get(from) || 0) + 1);
+        if (d > depth.get(n.id)) { depth.set(n.id, d); changed = true; }
+      }
+      if (!changed) break;
+    }
+    const cols = new Map();
+    for (const n of nodes) {
+      const d = Math.min(depth.get(n.id), 8);
+      if (!cols.has(d)) cols.set(d, []);
+      cols.get(d).push(n);
+    }
+    // Column x is a running cursor: a depth with many functions is split
+    // into sub-columns so no column grows taller than the viewport can show
+    // at a readable zoom. Callers stay left of callees.
+    const pos = new Map();
+    const MAX_COL_H = 720;
+    let x = 0;
+    const sortedDepths = [...cols.keys()].sort((a, b) => a - b);
+    for (const d of sortedDepths) {
+      const list = cols.get(d).sort((a, b) => (a.line || 0) - (b.line || 0));
+      let y = 0;
+      for (const n of list) {
+        const rows = 1 + (n.params?.length ? 1 : 0) + 1;
+        const h = HEAD_H + rows * ROW_H + 8;
+        if (y > 0 && y + h > MAX_COL_H) { y = 0; x += NODE_W + 80; }
+        pos.set(n.id, { x, y, w: NODE_W, h, depth: d });
+        y += h + LINE_GAP;
+      }
+      x += NODE_W + 80;
+    }
+    this._pos = pos;
+    this._edges = edges.filter((e) => pos.has(e.from) && pos.has(e.to));
   }
+
+  // ---- statement level: structured flow -----------------------------------
+
+  _layoutStatements() {
+    const nodes = this.data.nodes;
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    const COMPOUND = new Set(['if', 'loop', 'switch', 'try']);
+    const isCompound = (n) => COMPOUND.has(n.kind);
+    // Arms of a compound node, in edge order. A slot is one branch (then /
+    // else / body / case ...) holding the statements that arm owns.
+    // `branch` edges point at arm heads; `body` edges go into loop / try bodies.
+    const arms = new Map(nodes.map((n) => [n.id, []]));
+    for (const e of this.data.edges) {
+      if (!byId.has(e.from) || !byId.has(e.to)) continue;
+      if (e.kind !== 'branch' && e.kind !== 'body') continue;
+      const from = byId.get(e.from);
+      if (!isCompound(from)) continue;
+      // An `if` without else wires false -> the statement after the if; that
+      // target is outside this container and must not become an arm.
+      if (e.kind === 'branch' && e.label === 'false' && from.kind === 'if' && !/\belse\b/.test(from.text || '')) continue;
+      const list = arms.get(e.from);
+      let slot = list.find((s) => s.label === (e.label || ''));
+      if (!slot) { slot = { label: e.label || '', items: [] }; list.push(slot); }
+      slot.items.push(e.to);
+    }
+    for (const list of arms.values()) for (const s of list) s.items = [...new Set(s.items)];
+
+    // Everything claimed by an arm or a body edge is nested, not top-level.
+    const inArm = new Set();
+    for (const list of arms.values()) for (const s of list) for (const id of s.items) inArm.add(id);
+    for (const e of this.data.edges) if (e.kind === 'body') inArm.add(e.to);
+
+    // Measure text: wrap so a long statement stays readable. The header wraps
+    // at a width tied to the node width minus the nesting indent, so deeper
+    // nodes (narrower boxes) wrap a little earlier.
+    const wrap = (text, max) => {
+      const out = [];
+      for (const raw of String(text || '').split('\n')) {
+        let line = raw;
+        while (line.length > max) { let cut = line.lastIndexOf(' ', max); if (cut < max * 0.5) cut = max; out.push(line.slice(0, cut)); line = line.slice(cut).trimStart(); }
+        out.push(line);
+      }
+      return out;
+    };
+    const NODE_W_MAX = NODE_W + 80;
+    const measure = (n, depth) => {
+      const max = Math.max(24, Math.floor((NODE_W_MAX - RAIL * (depth + 1) - 60) / 7));
+      // Measure the plain text of the phrase; inline inputs are wider than
+      // the digits they replace, so count them as ~6 chars each.
+      const plain = String(n.phrase || n.header || n.text || '').replace(/\{\d+\}/g, '______');
+      const lines = wrap(plain, max);
+      return { lines, h: HEAD_H + (lines.length - 1) * ROW_H + 10 };
+    };
+
+    // Place a statement and everything nested inside it.
+    const pos = new Map();
+    const claimed = new Set();
+    const place = (n, x, y, depth) => {
+      const m = measure(n, depth);
+      // Each nesting level narrows the box so the containment is visible on
+      // the right edge too, not only through the left indent.
+      const w = NODE_W_MAX - RAIL * depth * 2;
+      const p = { x, y, w, h: m.h, depth, headerH: HEAD_H, lines: m.lines, container: isCompound(n), rail: RAIL, arms: [], kidIds: [] };
+      pos.set(n.id, p);
+      claimed.add(n.id);
+      if (!p.container) return p;
+      let cy = y + m.h;
+      const innerX = x + RAIL;
+      for (const slot of arms.get(n.id) || []) {
+        // An arm is a vertical stack: its head, then everything chained by
+        // `next` edges that is also inside an arm (so the chain stops at the
+        // statement after the container).
+        const stack = this._armStack(slot.items[0], byId, inArm);
+        if (!stack.length) continue;
+        const armY = cy;
+        for (const c of stack) {
+          if (claimed.has(c.id)) continue;
+          const cp = place(c, innerX, cy, depth + 1);
+          p.kidIds.push(c.id);
+          cy += cp.h + 4;
+        }
+        p.arms.push({ label: slot.label, y: armY, h: Math.max(0, cy - armY - 4) });
+      }
+      p.h = Math.max(m.h, cy - y + 4);
+      return p;
+    };
+
+    // Top level: statements no arm claims.
+    let y = 0;
+    for (const n of nodes) {
+      if (inArm.has(n.id)) continue;
+      const p = place(n, 0, y, 0);
+      y += p.h + 6;
+    }
+    // Orphans (referenced by an edge but never claimed).
+    for (const n of nodes) if (!claimed.has(n.id)) { const p = place(n, 0, y, 0); y += p.h + 6; }
+    this._pos = pos;
+    this._stmtEdges = this.data.edges.filter((e) => byId.has(e.from) && byId.has(e.to));
+    this._arms = arms;
+    this._inArm = inArm;
+  }
+
+  // Statements of one arm: the head, then `next` targets while they stay
+  // inside an arm (the chain stops at the statement after the container).
+  _armStack(headId, byId, inArm) {
+    const out = [];
+    const seen = new Set();
+    let cur = headId;
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      const n = byId.get(cur);
+      if (!n) break;
+      out.push(n);
+      const nxt = this.data.edges.find((e) => e.kind === 'next' && e.from === cur && inArm.has(e.to));
+      cur = nxt ? nxt.to : null;
+    }
+    return out;
+  }
+
+  // ---- render ----------------------------------------------------------------
 
   render() {
     this.gNodes.textContent = '';
     this.gEdges.textContent = '';
     this.nodeEls.clear();
-    for (const n of this.data.nodes) this._renderNode(n);
-    for (const e of this.data.edges) this._renderEdge(e);
+    if (this.mode === 'functions') {
+      for (const n of this.data.nodes) this._renderFunctionNode(n);
+      for (const e of this._edges) this._renderCallEdge(e);
+    } else {
+      for (const n of this.data.nodes) this._renderStatementNode(n);
+      for (const e of this._stmtEdges) this._renderFlowEdge(e);
+    }
+    this._applyView();
   }
 
-  _renderEdge(e) {
-    const a = this._pos.get(e.from), b = this._pos.get(e.to);
-    if (!a || !b) return;
-    const p1 = { x: this.pan.x + a.x + NODE_W, y: this.pan.y + a.y + HEAD_H / 2 };
-    const p2 = { x: this.pan.x + b.x, y: this.pan.y + b.y + HEAD_H / 2 };
-    const dx = Math.max(40, Math.abs(p2.x - p1.x) * 0.6);
-    ns('path', {
-      d: `M ${p1.x} ${p1.y} C ${p1.x + dx} ${p1.y}, ${p2.x - dx} ${p2.y}, ${p2.x} ${p2.y}`,
-      class: 'graph-edge' + (this.selected && this.selected === e.id ? ' selected' : '')
-    }, this.gEdges);
-  }
-
-  _renderNode(n) {
+  _renderFunctionNode(n) {
     const p = this._pos.get(n.id);
-    const box = el('div', 'gnode cgnode' + (this.selected === n.id ? ' selected' : ''), this.gNodes);
-    box.style.left = (this.pan.x + p.x) + 'px';
-    box.style.top = (this.pan.y + p.y) + 'px';
-    box.style.width = NODE_W + 'px';
+    const box = el('div', 'gnode cgnode fn' + (this.selected === n.id ? ' selected' : ''), this.gNodes);
     box.dataset.id = n.id;
+    box.style.left = p.x + 'px';
+    box.style.top = p.y + 'px';
+    box.style.width = p.w + 'px';
     const head = el('div', 'gnode-head', box);
-    const title = this.mode === 'functions' ? (n.name || '(anonymous)') : `${n.kind}: ${n.name || ''}`;
     if (n.edit) {
-      const input = el('input', 'cg-edit', head, title);
+      const input = el('input', 'cg-edit', head, n.name || '(anonymous)');
       input.dataset.editKey = n.edit.key;
       input.addEventListener('pointerdown', (ev) => ev.stopPropagation());
       input.addEventListener('dblclick', (ev) => ev.stopPropagation());
-      input.addEventListener('change', () => {
-        input.value = n.edit.value;
-        this.onEdit?.(n, input.value);
-      });
-    } else {
-      el('span', 'cg-title', head, title);
-    }
+      input.addEventListener('change', () => this.onEdit?.(n, input.value));
+    } else el('span', 'cg-title', head, n.name || '(anonymous)');
     el('span', 'gtag', head, 'L' + (n.line || '?'));
     const body = el('div', 'gnode-body', box);
-    if (this.mode === 'functions') {
-      if (n.params && n.params.length) el('div', 'grow', body, '(' + n.params.join(', ') + ')');
-      el('div', 'cg-calls', body, `${n.callCount || 0} 处调用`);
-    } else {
-      el('div', 'cg-text', body, (n.text || '').slice(0, 90));
+    if (n.params && n.params.length) el('div', 'grow', body, '(' + n.params.join(', ') + ')');
+    el('div', 'cg-calls', body, `${n.calledBy || 0} 处被调 / ${n.callCount || 0} 处调用`);
+    this._wireNode(box, n, () => this.onDrill?.(n));
+  }
+
+  _renderStatementNode(n) {
+    const p = this._pos.get(n.id);
+    const isContainer = p.container;
+    const box = el('div', 'gnode cgnode stmt kind-' + n.kind + (isContainer ? ' container' : '') + (this.selected === n.id ? ' selected' : ''), this.gNodes);
+    box.dataset.id = n.id;
+    box.style.left = p.x + 'px';
+    box.style.top = p.y + 'px';
+    box.style.width = p.w + 'px';
+    box.style.height = p.h + 'px';
+    // Left rail: one label per arm, sitting at the top of the arm.
+    if (isContainer) {
+      const rail = el('div', 'cg-rail', box);
+      for (const a of p.arms) {
+        const lab = el('span', 'cg-rail-label', rail, a.label || '');
+        lab.style.top = (a.y - p.y) + 'px';
+      }
     }
-    box.addEventListener('pointerdown', (ev) => { ev.stopPropagation(); this.select(n.id); });
-    box.addEventListener('dblclick', (ev) => {
-      ev.stopPropagation();
-      if (this.mode === 'functions') this.onDrill?.(n);
-      else this.onSelect?.(n);
+    const head = el('div', 'gnode-head', box);
+    el('span', 'cg-kind', head, n.label || n.kind);
+    // Header: the semantic phrase with inline editable slots, e.g.
+    // "把 自己.vel.y 减去 [20] × dt". Falls back to the raw header.
+    const code = el('code', 'cg-code', head);
+    this._renderPhrase(code, n);
+    el('span', 'gtag', head, 'L' + (n.line || '?'));
+    // Older `edits` (literal chips) are folded behind a toggle; conditions
+    // are already inline in the phrase, so only literals land here.
+    const lits = (n.edits || []).filter((e) => e.key !== 'condition');
+    if (lits.length && !n.phrase) {
+      const edits = el('div', 'cg-edits folded', box);
+      const toggle = el('button', 'cg-chip-toggle', edits, lits.length + ' 个字面量');
+      toggle.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+      toggle.addEventListener('click', (ev) => { ev.stopPropagation(); edits.classList.toggle('open'); });
+      for (const ed of lits) this._chip(edits, n, ed);
+    }
+    this._wireNode(box, n, () => this.onSelect?.(n));
+  }
+
+  // Render "text {0} text {1}" with each slot as an inline input.
+  _renderPhrase(code, n) {
+    const text = n.phrase || n.header || n.text || '';
+    const parts = String(text).split(/(\{\d+\})/);
+    const frag = document.createDocumentFragment();
+    for (const part of parts) {
+      const m = /^\{(\d+)\}$/.exec(part);
+      if (!m) {
+        if (part) frag.appendChild(document.createTextNode(part));
+        continue;
+      }
+      const ed = n.slots?.[Number(m[1])];
+      if (!ed) { frag.appendChild(document.createTextNode(part)); continue; }
+      const chip = el('label', 'cg-chip inline ' + (ed.kind || ''), frag);
+      chip.title = ed.hint ? `条件: ${ed.hint}` : `${ed.label}: ${ed.value}`;
+      const inp = el('input', 'cg-chip-input', chip);
+      inp.value = String(ed.value).replace(/\s*\n\s*/g, ' ');
+      inp.size = Math.max(1, Math.min(28, inp.value.length + 1));
+      inp.dataset.editStart = ed.start; inp.dataset.editEnd = ed.end;
+      inp.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+      inp.addEventListener('dblclick', (ev) => ev.stopPropagation());
+      inp.addEventListener('change', () => this.onEdit?.(n, inp.value, ed));
+      inp.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') { ev.preventDefault(); inp.blur(); }
+        if (ev.key === 'Escape') { inp.value = String(ed.value).replace(/\s*\n\s*/g, ' '); inp.blur(); }
+      });
+    }
+    code.appendChild(frag);
+  }
+
+  _chip(parent, n, ed) {
+    const chip = el('label', 'cg-chip', parent);
+    el('span', 'cg-chip-label', chip, ed.label);
+    const inp = el('input', 'cg-chip-input', chip);
+    inp.value = String(ed.value);
+    inp.dataset.editStart = ed.start; inp.dataset.editEnd = ed.end;
+    inp.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+    inp.addEventListener('dblclick', (ev) => ev.stopPropagation());
+    inp.addEventListener('change', () => this.onEdit?.(n, inp.value, ed));
+    inp.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); inp.blur(); }
+      if (ev.key === 'Escape') { inp.value = String(ed.value); inp.blur(); }
     });
+    return chip;
+  }
+
+  _wireNode(box, n, onDbl) {
+    box.addEventListener('pointerdown', (ev) => { ev.stopPropagation(); this.select(n.id); });
+    box.addEventListener('dblclick', (ev) => { ev.stopPropagation(); onDbl(); });
     this.nodeEls.set(n.id, box);
+  }
+
+  _renderCallEdge(e) {
+    const a = this._pos.get(e.from), b = this._pos.get(e.to);
+    if (!a || !b) return;
+    const y1 = a.y + HEAD_H / 2, y2 = b.y + HEAD_H / 2;
+    const x1 = a.x + a.w, x2 = b.x;
+    const dx = Math.max(40, (x2 - x1) * 0.5);
+    const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+    ns('path', { d, class: 'graph-edge call' + (this.selected === e.id ? ' selected' : ''), 'data-from': e.from, 'data-to': e.to }, this.gEdges);
+    if (e.label) {
+      const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+      const t = ns('text', { x: mx, y: my - 4, class: 'cg-edge-label', 'data-from': e.from, 'data-to': e.to }, this.gEdges);
+      t.textContent = e.label;
+    }
+  }
+
+  // Dim every call edge that does not touch the selected function, so the
+  // graph answers "what does this one call / who calls it" at a glance.
+  _highlightEdges() {
+    const sel = this.selected;
+    for (const p of this.gEdges.querySelectorAll('[data-from]')) {
+      const on = !sel || p.dataset.from === sel || p.dataset.to === sel;
+      p.classList.toggle('dim', !on);
+    }
+  }
+
+  _renderFlowEdge(e) {
+    const a = this._pos.get(e.from), b = this._pos.get(e.to);
+    if (!a || !b) return;
+    // Nesting is already expressed by containment; only cross-container
+    // control flow is drawn. Each kind gets its own lane to the left of the
+    // boxes so edges never pile up on one x.
+    if (e.kind === 'branch' || e.kind === 'body') return;
+    if (e.kind === 'next') {
+      // Sequential flow between two top-level (or same-depth) statements: a
+      // short vertical connector in the gap, only when they are neighbours.
+      if (a.depth !== b.depth || Math.abs(b.y - (a.y + a.h)) > 12) return;
+      const x = a.x + 10;
+      ns('path', { d: `M ${x} ${a.y + a.h} L ${x} ${b.y}`, class: 'graph-edge flow next' }, this.gEdges);
+      ns('path', { d: this._arrow(x, b.y - 1, 'down'), class: 'cg-arrow' }, this.gEdges);
+      return;
+    }
+    const lane = { exit: -10, back: -22, jump: -34 }[e.kind] ?? -10;
+    const x1 = a.x + lane, x2 = b.x + lane;
+    const y1 = a.y + HEAD_H / 2, y2 = b.y + HEAD_H / 2;
+    // Back edges (loop) leave from the bottom of the loop body and return
+    // to the header; exit / jump edges go from a header to the statement
+    // after the construct.
+    const d = e.kind === 'back'
+      ? `M ${x1} ${a.y + a.h - 6} C ${x1 - 28} ${a.y + a.h}, ${x2 - 28} ${y2}, ${x2} ${y2}`
+      : `M ${x1} ${y1} C ${x1 - 18} ${y1}, ${x2 - 18} ${y2}, ${x2} ${y2}`;
+    ns('path', { d, class: 'graph-edge flow ' + e.kind + (this.selected === e.id ? ' selected' : '') }, this.gEdges);
+    ns('path', { d: this._arrow(x2, y2, 'right'), class: 'cg-arrow' }, this.gEdges);
+    if (e.label) {
+      const t = ns('text', { x: Math.min(x1, x2) - 4, y: (y1 + y2) / 2, class: 'cg-edge-label', 'text-anchor': 'end' }, this.gEdges);
+      t.textContent = e.label;
+    }
+  }
+
+  _arrow(x, y, dir) {
+    const s = 5;
+    if (dir === 'down') return `M ${x - s} ${y - s * 1.6} L ${x} ${y} L ${x + s} ${y - s * 1.6}`;
+    return `M ${x - s * 1.6} ${y - s} L ${x} ${y} L ${x - s * 1.6} ${y + s}`;
   }
 
   select(id) {
     this.selected = id;
     for (const [nid, box] of this.nodeEls) box.classList.toggle('selected', nid === id);
+    this._highlightEdges();
     const node = this.data.nodes.find((n) => n.id === id);
     if (node) this.onSelect?.(node);
   }
 
+  // ---- interaction ---------------------------------------------------------------
+
   _bind() {
     const root = this.root;
+    let drag = null;
     root.addEventListener('pointerdown', (ev) => {
       if (ev.target.closest('.gnode')) return;
-      if (ev.button === 0) this.select(null);
-      if (ev.button === 1 || ev.button === 2 || ev.shiftKey) {
-        const p = { sx: ev.clientX, sy: ev.clientY, ox: this.pan.x, oy: this.pan.y };
-        const move = (e) => { this.pan.x = p.ox + e.clientX - p.sx; this.pan.y = p.oy + e.clientY - p.sy; this._applyPan(); };
-        const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
-        window.addEventListener('pointermove', move);
-        window.addEventListener('pointerup', up);
-      }
+      if (ev.button !== 0 && ev.button !== 1) return;
+      drag = { sx: ev.clientX, sy: ev.clientY, ox: this.view.x, oy: this.view.y };
+      root.classList.add('panning');
+      root.setPointerCapture?.(ev.pointerId);
+      ev.preventDefault();
     });
-    root.addEventListener('wheel', (ev) => { ev.preventDefault(); this.pan.x -= ev.deltaX; this.pan.y -= ev.deltaY; this._applyPan(); }, { passive: false });
+    root.addEventListener('pointermove', (ev) => {
+      if (!drag) return;
+      this.view.x = drag.ox + (ev.clientX - drag.sx);
+      this.view.y = drag.oy + (ev.clientY - drag.sy);
+      this._applyView();
+    });
+    const end = () => { drag = null; root.classList.remove('panning'); };
+    root.addEventListener('pointerup', end);
+    root.addEventListener('pointercancel', end);
+    root.addEventListener('wheel', (ev) => {
+      ev.preventDefault();
+      if (ev.ctrlKey || ev.metaKey) {
+        // Zoom around the cursor so the point under the mouse stays put.
+        const r = root.getBoundingClientRect();
+        const mx = ev.clientX - r.left, my = ev.clientY - r.top;
+        const k = ev.deltaY < 0 ? 1.1 : 1 / 1.1;
+        const nscale = Math.max(0.4, Math.min(2.5, this.view.scale * k));
+        const wx = (mx - this.view.x) / this.view.scale, wy = (my - this.view.y) / this.view.scale;
+        this.view.x = mx - wx * nscale; this.view.y = my - wy * nscale; this.view.scale = nscale;
+      } else {
+        this.view.x -= ev.deltaX; this.view.y -= ev.deltaY;
+      }
+      this._applyView();
+    }, { passive: false });
   }
 
-  _applyPan() {
-    for (const [id, box] of this.nodeEls) {
-      const p = this._pos.get(id);
-      if (!p) continue;
-      box.style.left = (this.pan.x + p.x) + 'px';
-      box.style.top = (this.pan.y + p.y) + 'px';
-    }
-    this.renderEdgesOnly();
+  _applyView() {
+    const t = `translate(${this.view.x}px, ${this.view.y}px) scale(${this.view.scale})`;
+    this.gNodes.style.transform = t;
+    this.gNodes.style.transformOrigin = '0 0';
+    // Edges are in the same coordinate space; transform the <g> too.
+    this.gEdges.style.transform = t;
+    this.gEdges.style.transformOrigin = '0 0';
   }
 
-  renderEdgesOnly() {
-    this.gEdges.textContent = '';
-    for (const e of this.data.edges) this._renderEdge(e);
+  fit() {
+    const r = this.root.getBoundingClientRect();
+    let maxX = 0, maxY = 0;
+    for (const p of this._pos?.values() || []) { maxX = Math.max(maxX, p.x + p.w); maxY = Math.max(maxY, p.y + p.h); }
+    if (!maxX || !maxY) { this.view = { x: 40, y: 24, scale: 1 }; this._applyView(); return; }
+    const s = Math.min(1, (r.width - 40) / maxX, (r.height - 40) / maxY);
+    // Never shrink past the point where 12px code stops being legible; the
+    // user pans instead of reading ants.
+    this.view = { x: 20, y: 20, scale: Math.max(0.7, s) };
+    this._applyView();
   }
 
-  fit() { this.pan = { x: 40, y: 20 }; this._applyPan(); }
   focus(id) {
     const node = this.data.nodes.find((n) => n.id === id);
     if (!node) return;
     this.select(id);
     const p = this._pos.get(id);
+    if (!p) return;
     const r = this.root.getBoundingClientRect();
-    this.pan.y = Math.round(r.height / 2 - p.y - this._nodeHeight(node) / 2);
-    this._applyPan();
+    this.view.x = Math.round(r.width / 2 - (p.x + p.w / 2) * this.view.scale);
+    this.view.y = Math.round(r.height / 2 - (p.y + p.h / 2) * this.view.scale);
+    this._applyView();
   }
 }

@@ -4,7 +4,7 @@ import { SceneDocument, isUIComponent, newEntityId, COMPONENT_CATALOG } from '..
 import { LogicGraph } from '../src/graph.js';
 import { GraphCanvas } from './graph-canvas.js';
 import { CodeGraphCanvas } from './codegraph-canvas.js';
-import { buildFunctionGraph, buildStatementGraph, renameFunction, writeNodeEdit } from '../src/codeparse.js';
+import { buildFunctionGraph, buildStatementGraph, renameFunction, writeNodeEdit, applyEdits } from '../src/codeparse.js';
 import { Bridge } from '../src/bridge.js';
 
 const doc = new SceneDocument();
@@ -1063,7 +1063,30 @@ async function flushTab(path) {
   setSaved('已保存', 'saved');
   log(`已保存 ${path}`, 'ok');
   renderTabs();
+  scheduleProjectReload(path);
   return true;
+}
+
+// The project runs the code it loaded when the scene opened. A saved source
+// file therefore needs a remount to take effect; without this every edit
+// looks "ignored" until the user closes and reopens the scene by hand.
+// Only source files under the project's entry directory trigger it, and only
+// while a scene is open. Debounced so a burst of saves remounts once.
+let reloadTimer = null;
+function scheduleProjectReload(path) {
+  if (!live.mounted && !live.activeScene) return;
+  const cfg = live.config || {};
+  const dir = (cfg.entryDir || '').replace(/\\/g, '/').replace(/^\.\/|\/$/g, '');
+  const p = String(path || '').replace(/\\/g, '/');
+  const isSource = /\.(m?js|cjs|ts|glsl|vert|frag|css|html)$/.test(p) && (dir ? p.startsWith(dir + '/') : p !== 'scene.loomweave.json');
+  if (!isSource) return;
+  clearTimeout(reloadTimer);
+  reloadTimer = setTimeout(() => {
+    reloadTimer = null;
+    if (!live.mounted && !live.activeScene) return;
+    log(`源码已更新，重新加载项目 (${p})`, '');
+    loadPreview();
+  }, 400);
 }
 
 async function saveActiveTab() {
@@ -2611,10 +2634,17 @@ async function stopPreview({ silent = false } = {}) {
   live.activeScene = null; live.mounted = false; live.devUrl = null; live.handle = null; liveCam = null;
   // Remove the mirror entities: they are views of the project's objects and
   // have no meaning once the project is closed.
+  // Live entities stay in the document when the scene closes: their
+  // LiveFields hold the values the user tuned in the inspector, and the next
+  // time the scene opens syncLiveIntoDoc pushes them back into the project
+  // before reading anything. Removing them here would silently discard
+  // every inspector edit on close/reopen. Only the per-mount runtime handles
+  // (bounds / edges used for the selection outline) are dropped.
   applyingRemote = true;
-  doc.beginAction('unmirror', { silent: true });
-  for (const [id, e] of [...doc.entities]) if (e.live) doc.removeEntity(id);
-  doc.endAction();
+  for (const e of doc.entities.values()) {
+    if (!e.live) continue;
+    delete e.liveBounds; delete e.liveEdges; delete e.liveCorners;
+  }
   applyingRemote = false;
   select(null);
   rebuildViews(); renderTree();
@@ -2956,46 +2986,45 @@ function ensureCodeCanvas() {
   const root = document.getElementById('graph-canvas');
   clearGraphDom();
   codeCanvas = new CodeGraphCanvas(root, {
+    highlight: (text, lang) => HL.highlight(text, lang),
     onSelect: (n) => {
       const crumb = document.getElementById('graph-crumb');
       if (crumb) crumb.dataset.selected = n.id || '';
     },
     onDrill: (n) => drillIntoFunction(n.id),
     onBack: () => backToFunctions(),
-    onEdit: (node, value) => applyCodeGraphEdit(node, value)
+    onEdit: (node, value, span) => applyCodeGraphEdit(node, value, span)
   });
   return codeCanvas;
 }
 
-// Two-way sync: a graph node edit is applied to the exact source span, then
-// written through the tab so the file on disk and the code editor stay in
-// lockstep. Syntax-breaking edits are rejected before touching the tab.
-async function applyCodeGraphEdit(node, value) {
+// Two-way sync: a graph edit is applied to the exact source span the graph
+// node carries (start/end offsets from the last parse), then written through
+// the tab so the file on disk and the code editor stay in lockstep. The span
+// is validated against the live text first, so a stale offset (the file was
+// edited after the graph was built) is refused instead of corrupting code.
+// Syntax-breaking edits are rejected before touching the tab.
+async function applyCodeGraphEdit(node, value, span) {
   const path = codeGraph.file || activeTab;
   const t = path && tabs.get(path);
   if (!t) { toast('没有打开的代码文件'); return; }
+  const e = span || (node && node.edit);
+  if (!e || typeof e.start !== 'number') { toast('该节点没有可编辑区间'); return; }
   try {
-    // Offsets come from the graph snapshot. Re-parse the live text and find
-    // the matching node so edits never land at stale positions.
     const src = t.text;
-    const fresh = buildFunctionGraph(src);
-    let nodeNow = fresh.nodes.find((n) => n.id === node.id);
-    if (!nodeNow) {
-      // Statement ids embed a line number, which shifts after any edit. Match
-      // by original text instead so a stale id still finds its statement.
-      const fn = fresh.functions.find((f) => node.id.startsWith('stmt_') ? f.id === codeGraph.fnId : f.id === node.id);
-      const pool = fn ? buildStatementGraph(src, fn).nodes : [];
-      nodeNow = pool.find((n) => n.id === node.id) || pool.find((n) => n.text === node.text) || null;
+    if (src.slice(e.start, e.end) !== String(e.value ?? '').trim() && src.slice(e.start, e.end) !== String(e.value ?? '')) {
+      throw new Error('源码已变化，请刷新代码图后重试');
     }
-    if (!nodeNow) throw new Error('节点已不存在于当前代码');
-    const next = writeNodeEdit(src, nodeNow, value);
-    t.text = next;
+    const out = applyEdits(src, [{ start: e.start, end: e.end, text: String(value) }]);
+    buildFunctionGraph(out); // syntax gate: throws on a broken file
+    t.text = out;
     t.dirty = true;
     setSaved('未保存', 'dirty');
     renderTabs();
+    renderEditor();
     const ok = await flushTab(path);
     if (!ok) { toast('写入失败'); return; }
-    log(`代码图已回写 ${node.edit.key} = ${value}`, 'ok');
+    log(`代码图已回写 ${e.label || e.key} = ${value}`, 'ok');
     if (state.view === 'graph') loadCodeGraph();
     renderInspector();
   } catch (err) {
@@ -3065,6 +3094,7 @@ function loadCodeGraph() {
     return;
   }
   const wasFn = codeGraph.fnId;
+  const prevMode = codeGraph.mode;
   const src = t.text;
   codeGraph.src = src;
   codeGraph.file = activeTab;
@@ -3074,6 +3104,7 @@ function loadCodeGraph() {
       if (fn) {
         codeGraph.data = buildStatementGraph(src, fn);
         cc.setData(codeGraph.data, 'statements');
+        if (prevMode !== 'statements') cc.fit();
         return renderGraphCrumb();
       }
       codeGraph.mode = 'functions';
@@ -3548,6 +3579,41 @@ if (new URLSearchParams(location.search).has('selftest')) {
         const idle = await liveExec('setRunning', false);
         r.checks.fpsBackToIdle = idle === 'idle' && (await liveExec('isPlaying')) === false;
         r.checks.fpsEnemiesResetOnIdle = JSON.stringify((await liveExec('read', doc.entities.get(enemyId).live.object)).position) === JSON.stringify(e0.position);
+        // Inspector edits must survive a play/stop round: nothing in the
+        // round reset may overwrite a value the user tuned through the
+        // inspector. Covers player.speed (cfg) and enemy hp (reset by
+        // adoptSpawn) and weapon mag.
+        const enemyE = doc.entities.get(enemyId);
+        const hpBefore = (await liveExec('describe', enemyE.live.object)).find((f) => f.key === 'hp')?.value;
+        await liveExec('writeField', playerE.live.object, 'speed', 7.5);
+        await liveExec('writeField', enemyE.live.object, 'hp', 99);
+        await liveExec('setRunning', true);
+        await sleep(150);
+        await liveExec('setRunning', false);
+        const speedAfterRound = (await liveExec('describe', playerE.live.object)).find((f) => f.key === 'speed')?.value;
+        const hpAfterRound = (await liveExec('describe', enemyE.live.object)).find((f) => f.key === 'hp')?.value;
+        r.checks.fpsInspectorEditsSurviveRound = speedAfterRound === 7.5 && hpAfterRound === 99;
+        await liveExec('writeField', playerE.live.object, 'speed', speedBefore);
+        await liveExec('writeField', enemyE.live.object, 'hp', hpBefore);
+        // Close / reopen the scene must not discard inspector edits either:
+        // live entities stay in the document (only runtime handles are
+        // dropped) and the next mirror pushes their values back first.
+        const pComp = [...playerE.components.values()].find((c) => c.type === 'LiveFields');
+        applyingRemote = true;
+        doc.setField(playerE.id, pComp.id, 'speed', 7.5, { source: 'live' });
+        applyingRemote = false;
+        await liveExec('writeField', playerE.live.object, 'speed', speedBefore);
+        stopPreview({ silent: true });
+        r.checks.liveEntitiesKeptOnClose = doc.entities.has(playerE.id) && pComp.fields.speed === 7.5;
+        // Reopen for real (remount), then let the mirror push the saved value.
+        await openScene(live.scenes[0] || null, {});
+        for (let i = 0; i < 40 && !live.mounted; i++) await sleep(150);
+        await syncLiveIntoDoc();
+        const speedReopen = (await liveExec('describe', playerE.live.object))?.find((f) => f.key === 'speed')?.value;
+        r.checks.fpsInspectorEditsSurviveReopen = speedReopen === 7.5;
+        applyingRemote = true;
+        doc.setField(playerE.id, pComp.id, 'speed', speedBefore, { source: 'live' });
+        applyingRemote = false;
         // Level meshes are editable too: a wall's color / solid flags write
         // straight to the running project, and toggling solid changes the
         // collider count the player collides against.
@@ -3601,6 +3667,48 @@ if (new URLSearchParams(location.search).has('selftest')) {
       const sd = await lw().saveDoc('scene.loomweave.json', doc.serialize());
       const ld = await lw().loadDoc('scene.loomweave.json');
       r.checks.sceneDocPersists = !!(sd?.ok && ld?.ok && Array.isArray(ld.value?.entities) && ld.value.entities.length > 0);
+
+      // Code graph: the semantic phrase layer translates statements to plain
+      // language with exact editable slots, and a slot edit writes back to
+      // the source span without touching anything else.
+      {
+        const sample = [
+          'function tick(n) {',
+          '  let total = 0;',
+          '  for (const item of list) {',
+          '    if (item.price > 100 && n !== 0) { total += item.price * 2; continue; }',
+          '    while (total < 0) { total += 1; }',
+          '  }',
+          '  do { total -= 1; } while (total > 10);',
+          '  return total;',
+          '}',
+        ].join('\n');
+        const fg = buildFunctionGraph(sample);
+        const g = buildStatementGraph(sample, fg.functions[0]);
+        const byPhrase = Object.fromEntries(g.nodes.map((n) => [n.id, n]));
+        const ifN = g.nodes.find((n) => n.kind === 'if');
+        const forN = g.nodes.find((n) => n.kind === 'loop' && /每一个/.test(n.phrase || ''));
+        const whileN = g.nodes.find((n) => n.kind === 'loop' && /当 .* 时 重复/.test(n.phrase || ''));
+        const doN = g.nodes.find((n) => n.kind === 'loop' && /直到/.test(n.phrase || ''));
+        const cont = g.nodes.find((n) => n.kind === 'continue');
+        const ret = g.nodes.find((n) => n.kind === 'return');
+        r.checks.codeGraphPhraseIf = ifN?.phrase === '如果 {0}' && ifN.slots[0]?.kind === 'condition' && /item.price > 100 并且 n ≠ 0/.test(ifN.slots[0].hint);
+        r.checks.codeGraphPhraseFor = forN?.phrase === '对 list 里的每一个 item 重复';
+        r.checks.codeGraphPhraseWhile = whileN?.phrase === '当 {0} 时 重复' && whileN.slots[0]?.value === 'total < 0';
+        r.checks.codeGraphPhraseDoWhile = doN?.phrase === '重复 … 直到 {0}' && doN.slots[0]?.value === 'total > 10';
+        r.checks.codeGraphPhraseContinue = cont?.phrase === '进入下一轮';
+        r.checks.codeGraphPhraseReturn = ret?.phrase === '返回 total';
+        const lit = g.nodes.find((n) => n.slots.some((s) => s.kind === 'number' && s.value === '2'));
+        r.checks.codeGraphLiteralSlot = !!lit && sample.slice(lit.slots.find((s) => s.value === '2').start, lit.slots.find((s) => s.value === '2').end) === '2';
+        // Edit: write "3" over the "2" slot; everything else stays byte-identical.
+        const two = lit.slots.find((s) => s.value === '2');
+        const edited = applyEdits(sample, [{ start: two.start, end: two.end, text: '3' }]);
+        r.checks.codeGraphSlotEditPrecise = edited === sample.replace('item.price * 2', 'item.price * 3');
+        // Nesting: the if sits inside the for body; the while is a sibling of
+        // the if inside the same for body; do-while is at function top level.
+        r.checks.codeGraphNesting = (ifN.depth === 1) && (whileN.depth === 1) && (doN.depth === 0);
+        void byPhrase;
+      }
 
       // Visual: black theme - no blue cast in surfaces.
       const bg = getComputedStyle(document.body).backgroundColor;
