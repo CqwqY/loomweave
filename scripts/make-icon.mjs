@@ -46,7 +46,9 @@ function render(size) {
   // 16px frame stays legible (about 22% of the side). Coverage is the
   // fraction of the pixel inside the rounded rect, applied to alpha so the
   // corners are transparent on whatever surface Windows composites the icon.
-  const radius = size * 0.22;
+  // Small frames need a slightly larger ratio: at 16px a 22% radius is only
+  // 3.5px and the 1px anti-alias ramp leaves the corner almost square.
+  const radius = size * (size <= 16 ? 0.27 : 0.22);
   const rampPx = 1;
   const edgeW = 1.5;         // device pixels; a hairline so the icon reads on dark taskbars
   for (let y = 0; y < size; y++) {
