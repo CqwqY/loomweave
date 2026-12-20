@@ -10,11 +10,12 @@
   --fg: #e6e6e6;
   --muted: #8a8a8a;
   --dim: #5c5c5c;
-  /* Accent: warm amber. Carries selection, primary action and live state
-     only; everything else stays neutral. */
-  --accent: #e8b04a;
-  --accent2: #f2c86a;
-  --accent-dim: #4a3a1a;
+  /* Accent: black-grey only. "Accent" is a brightness step (near-white),
+     not a hue, so selection reads through contrast against the neutral
+     surfaces. --accent2 is the brightest step for text on dark surfaces. */
+  --accent: #c8c8c8;
+  --accent2: #f5f5f5;
+  --accent-dim: #2e2e2e;
   /* AI pending: desaturated violet, muted so it reads as "awaiting review"
      rather than decoration. */
   --pending: #b48ad6;
@@ -140,8 +141,8 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .tabbar-tools { margin-left: auto; display: flex; align-items: center; gap: 6px; padding: 0 10px; }
 .tabbar-tools button { font-size: 12px; padding: 3px 10px; border: 1px solid var(--border); color: var(--fg); background: var(--bg3); border-radius: 4px; }
 .tabbar-tools button:hover { border-color: var(--accent); color: var(--accent); }
-.tabbar-tools button.run { background: var(--accent); border-color: var(--accent); color: #1a1206; font-weight: 600; }
-.tabbar-tools button.run:hover { background: var(--accent2); color: #1a1206; }
+.tabbar-tools button.run { background: var(--accent2); border-color: var(--accent2); color: #0a0a0a; font-weight: 600; }
+.tabbar-tools button.run:hover { background: #ffffff; color: #0a0a0a; }
 .tabbar-tools button.running { border-color: var(--ok); color: var(--ok); background: transparent; }
 
 #center-body { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
@@ -216,7 +217,7 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .file-item.selected { background: var(--bg4); color: var(--fg); }
 .file-item.selected .fname { color: var(--accent2); }
 .file-item.selected .et-icon, .file-item.selected .ficon { color: var(--accent); }
-.file-item.drop-target { outline: 1px dashed var(--accent); outline-offset: -1px; background: rgba(232, 176, 74, 0.08); }
+.file-item.drop-target { outline: 1px dashed var(--accent); outline-offset: -1px; background: rgba(200, 200, 200, 0.08); }
 .file-item .chev {
   width: 20px; height: 20px; display: inline-flex; align-items: center; justify-content: center;
   color: var(--dim); font-size: 9px; transition: transform 0.1s; flex: 0 0 20px;
@@ -269,6 +270,54 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .ctx-menu .ctx-sep { height: 1px; margin: 4px 0; background: var(--border); }
 .ctx-menu .ctx-key { margin-left: auto; color: var(--dim); font-size: 11px; padding-left: 18px; }
 
+/* ---- popover (anchored floating panel: recent workspaces, add window) ---- */
+.popover {
+  position: fixed; z-index: 1000; min-width: 280px; max-width: 440px; max-height: 60vh; overflow-y: auto;
+  background: var(--bg2); border: 1px solid var(--border2); border-radius: 4px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55); font-size: 12px; padding: 4px 0;
+}
+.popover-title { padding: 6px 12px 4px; font-size: 11px; color: var(--dim); }
+.popover-row {
+  display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 10px;
+  width: 100%; padding: 6px 12px; background: none; border: 0; color: var(--fg);
+  font: inherit; text-align: left; cursor: pointer;
+}
+.popover-row:hover, .popover-row.active { background: var(--bg4); }
+.popover-row.active .pr-name { color: var(--accent); }
+.pr-name { font-weight: 500; white-space: nowrap; }
+.pr-path { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pr-remove { color: var(--dim); padding: 0 4px; font-size: 11px; }
+.pr-remove:hover { color: var(--err); }
+.popover-empty { padding: 10px 12px; color: var(--muted); }
+
+/* ---- window system: docked panels are normal grid children; a torn-out
+   panel becomes a fixed-position window with a resize grip and a pin button */
+.tb-sep { width: 1px; height: 16px; background: var(--border2); margin: 0 4px; }
+.win-drag-handle { cursor: grab; user-select: none; }
+.win-drag-handle:active { cursor: grabbing; }
+.floating {
+  position: fixed !important; z-index: 900;
+  background: var(--bg2); border: 1px solid var(--border2); border-radius: 4px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.6);
+  display: flex; flex-direction: column; min-width: 0; min-height: 0;
+}
+.floating > .panel-header { border-bottom: 1px solid var(--border); cursor: grab; }
+.floating.hidden-window { display: none; }
+.hidden-window { display: none !important; }
+/* A dock whose occupant left (floating/hidden) must not leave its border behind. */
+#files.hidden-window, #files.floating { border-right-color: transparent; }
+#console.hidden-window, #console.floating { border-top-color: transparent; }
+.win-pin {
+  margin-left: auto; font-size: 11px; padding: 1px 8px; border: 1px solid var(--border2);
+  color: var(--muted); background: var(--bg3); border-radius: 3px; cursor: pointer;
+}
+.win-pin:hover { color: var(--fg); border-color: var(--fg); }
+.win-resize {
+  position: absolute; right: 0; bottom: 0; width: 14px; height: 14px; cursor: nwse-resize; z-index: 2;
+  background: linear-gradient(135deg, transparent 0 50%, var(--border2) 50% 55%, transparent 55% 70%, var(--border2) 70% 75%, transparent 75%);
+}
+.win-resize:hover { background: linear-gradient(135deg, transparent 0 50%, var(--fg) 50% 55%, transparent 55% 70%, var(--fg) 70% 75%, transparent 75%); }
+
 /* ---- file explorer (VSCode style) ---- */
 .file-tree { flex: 1; overflow: auto; padding: 4px 0; user-select: none; }
 .file-item {
@@ -278,7 +327,7 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .file-item:hover { background: var(--bg3); }
 .file-item.selected { background: var(--bg4); color: var(--fg); }
 .file-item.selected .fname { color: var(--accent2); }
-.file-item.drop-target { outline: 1px dashed var(--accent); outline-offset: -1px; background: rgba(232, 176, 74, 0.08); }
+.file-item.drop-target { outline: 1px dashed var(--accent); outline-offset: -1px; background: rgba(200, 200, 200, 0.08); }
 .file-item .chev {
   width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center;
   color: var(--dim); font-size: 10px; transition: transform 0.1s;

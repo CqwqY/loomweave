@@ -51,6 +51,7 @@ ipcHandle('workspace:pick', async () => {
 ipcHandle('workspace:open', (dir) => ws.open(dir));
 ipcHandle('workspace:get', () => ws.root);
 ipcHandle('workspace:recent', () => ws.recent());
+ipcHandle('workspace:forgetRecent', (_e, dir) => ws.forgetRecent(String(dir || '')));
 
 ipcHandle('fs:list', (rel) => ws.list(rel));
 ipcHandle('fs:read', (rel) => ws.read(rel));

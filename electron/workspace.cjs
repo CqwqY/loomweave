@@ -172,9 +172,19 @@ class Workspace {
     try {
       const list = this.recent().filter((p) => p !== abs);
       list.unshift(abs);
-      fs.mkdirSync(path.dirname(RECENT_FILE), { recursive: true });
-      fs.writeFileSync(RECENT_FILE, JSON.stringify(list.slice(0, MAX_RECENT)), 'utf8');
+      this._writeRecent(list.slice(0, MAX_RECENT));
     } catch { /* non-fatal */ }
+  }
+
+  forgetRecent(abs) {
+    // Only edits the recent list; never touches the directory itself.
+    this._writeRecent(this.recent().filter((p) => p !== abs));
+    return this.recent();
+  }
+
+  _writeRecent(list) {
+    fs.mkdirSync(path.dirname(RECENT_FILE), { recursive: true });
+    fs.writeFileSync(RECENT_FILE, JSON.stringify(list), 'utf8');
   }
 }
 

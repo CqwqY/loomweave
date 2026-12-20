@@ -202,7 +202,10 @@ let liveCam = null;          // THREE.PerspectiveCamera|OrthographicCamera mirro
 let liveCamInfo = null;      // raw matrix snapshot from the bridge
 const liveOrbit = { theta: Math.PI / 4, phi: Math.PI / 3, dist: 10, target: new THREE.Vector3(0, 0.5, 0), active: false };
 
-const selBox = new THREE.Box3Helper(new THREE.Box3(), 0xe8b04a);
+// Selection colour comes from the theme so a palette change never needs a JS edit.
+const SEL_COLOR = (() => { try { return getComputedStyle(document.documentElement).getPropertyValue('--accent2').trim() || '#f5f5f5'; } catch { return '#f5f5f5'; } })();
+const selBoxColor = new THREE.Color(SEL_COLOR);
+const selBox = new THREE.Box3Helper(new THREE.Box3(), selBoxColor);
 selBox.visible = false;
 scene.add(selBox);
 // Overlay twin of the selection box: shares the Box3, drawn by drawOverlay().
@@ -246,7 +249,7 @@ function buildOverlayShape() {
     const c = [];
     for (let i = 0; i < 8; i++) c.push(projectToOverlay(new THREE.Vector3((i & 1) ? b.max.x : b.min.x, (i & 2) ? b.max.y : b.min.y, (i & 4) ? b.max.z : b.min.z)));
     const E = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
-    for (const [a, d] of E) if (c[a] && c[d]) lines.push({ pts: [[c[a].x, c[a].y], [c[d].x, c[d].y]], color: 'rgba(232,176,74,0.95)', width: 1.5 });
+    for (const [a, d] of E) if (c[a] && c[d]) lines.push({ pts: [[c[a].x, c[a].y], [c[d].x, c[d].y]], color: SEL_COLOR, width: 1.5 });
   }
   // Gizmo arrows.
   if (liveGizmo.visible) {
@@ -260,7 +263,7 @@ function buildOverlayShape() {
         lines.push({ pts: [[t.x, t.y], [t.x - 9 * Math.cos(ang - 0.4), t.y - 9 * Math.sin(ang - 0.4)], [t.x - 9 * Math.cos(ang + 0.4), t.y - 9 * Math.sin(ang + 0.4)], [t.x, t.y]], color: a.color, width: 1 });
         hits.push({ x: t.x, y: t.y, r: 2.5, color: a.color });
       }
-      hits.push({ x: o.x, y: o.y, r: 5, color: '#e8b04a' });
+      hits.push({ x: o.x, y: o.y, r: 5, color: SEL_COLOR });
     }
   }
   return { lines, hits };
@@ -301,7 +304,7 @@ function drawOverlay() {
     const c = [];
     for (let i = 0; i < 8; i++) c.push(projectToOverlay(new THREE.Vector3((i & 1) ? b.max.x : b.min.x, (i & 2) ? b.max.y : b.min.y, (i & 4) ? b.max.z : b.min.z)));
     const E = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
-    octx.strokeStyle = 'rgba(232,176,74,0.95)';
+    octx.strokeStyle = SEL_COLOR;
     octx.beginPath();
     for (const [a, d] of E) { if (!c[a] || !c[d]) continue; octx.moveTo(c[a].x, c[a].y); octx.lineTo(c[d].x, c[d].y); }
     octx.stroke();
@@ -321,7 +324,7 @@ function drawOverlay() {
         octx.lineTo(t.x - 9 * Math.cos(ang + 0.4), t.y - 9 * Math.sin(ang + 0.4));
         octx.closePath(); octx.fill();
       }
-      octx.fillStyle = '#e8b04a';
+      octx.fillStyle = SEL_COLOR;
       octx.beginPath(); octx.arc(o.x, o.y, 5, 0, Math.PI * 2); octx.fill();
     }
   }
@@ -1129,6 +1132,9 @@ async function initWorkspace() {
   else showNoWorkspace();
   document.getElementById('btn-open-dir').onclick = openWorkspaceDialog;
   document.getElementById('btn-recent-dirs').onclick = showRecentDirs;
+  document.getElementById('btn-windows').onclick = showWindowsMenu;
+  initWindowDragging();
+  applyWinLayout();
   lw().onWorkspaceChanged(applyWorkspace);
   lw().onFsChanged(() => scheduleTreeRefresh());
   lw().onPreviewMessage((type, detail) => onPreviewMessage(type, detail));
@@ -1139,15 +1145,319 @@ async function openWorkspaceDialog() {
   if (r?.ok && r.value) { toast('工作目录: ' + shortDir(r.value)); log(`打开工作目录 ${r.value}`, 'ok'); }
 }
 
+// ---- popover (anchored floating panel) ---------------------------------------------
+// One shared popover shell: anchored under a trigger button, closes on
+// outside click / Esc, and lays its content out with the host's panel styles.
+// Used by the "recent workspaces" and "add window" menus.
+let popoverEl = null;
+function closePopover() {
+  if (!popoverEl) return;
+  popoverEl.remove();
+  popoverEl = null;
+  document.removeEventListener('pointerdown', popoverOutside, true);
+}
+function popoverOutside(e) {
+  if (popoverEl && !popoverEl.contains(e.target) && !e.target.closest?.('[data-popover-trigger]')) closePopover();
+}
+function openPopover(trigger, build) {
+  closePopover();
+  trigger.setAttribute('data-popover-trigger', '1');
+  const el = document.createElement('div');
+  el.className = 'popover';
+  build(el);
+  document.body.appendChild(el);
+  // Anchor below the trigger, clamped to the window.
+  const r = trigger.getBoundingClientRect();
+  const w = el.offsetWidth, h = el.offsetHeight;
+  el.style.left = Math.max(4, Math.min(r.left, innerWidth - w - 4)) + 'px';
+  el.style.top = Math.max(4, Math.min(r.bottom + 4, innerHeight - h - 4)) + 'px';
+  popoverEl = el;
+  setTimeout(() => document.addEventListener('pointerdown', popoverOutside, true), 0);
+  return el;
+}
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePopover(); });
+
+// ---- window system (Blender-style: panels can be torn out into floating
+//      windows, resized, hidden and pinned back to their docked slot) ---------
+//
+// Docked = the panel's normal CSS grid position. Floating = the panel gets
+// `.floating` (position: fixed) plus inline left/top/width/height, a resize
+// handle at its bottom-right corner and a pin button in its header. The drag
+// handle is the panel's existing header, so no extra chrome is added when
+// docked. Layout is persisted in localStorage so a torn-out panel comes back
+// where the user left it.
+
+const WINDOWS = {
+  files:     { el: 'files',         title: '资源管理器' },
+  viewport:  { el: 'viewport-panel', title: '视口', noFloat: true },
+  code:      { el: 'editor-panel',  title: '代码',   noFloat: true },
+  console:   { el: 'console',       title: '控制台' },
+  hierarchy: { el: 'hierarchy',     title: '层级' },
+  inspector: { el: 'inspector',     title: '检查器' },
+};
+const WIN_LAYOUT_KEY = 'lw.windows';
+// Panels that live inside #right-col stack vertically; a hidden one must
+// give its space to its sibling, which the inline flex-bases below handle.
+const winState = (() => {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(WIN_LAYOUT_KEY) || 'null'); } catch { saved = null; }
+  const base = { floating: {}, hidden: [] };
+  return saved && typeof saved === 'object' ? { ...base, ...saved } : base;
+})();
+function saveWinLayout() { try { localStorage.setItem(WIN_LAYOUT_KEY, JSON.stringify(winState)); } catch { /* quota */ } }
+function winEl(id) { return document.getElementById(WINDOWS[id].el); }
+function winHead(id) { return winEl(id)?.querySelector(':scope > .panel-header'); }
+function isFloating(id) { return !!winState.floating[id]; }
+function isHidden(id) { return winState.hidden.includes(id); }
+
+// Apply persisted state on boot (before the first layout pass).
+function applyWinLayout() {
+  for (const id of Object.keys(WINDOWS)) {
+    if (WINDOWS[id].noFloat) continue;
+    const el = winEl(id);
+    if (!el) continue;
+    el.classList.toggle('hidden-window', isHidden(id));
+    if (isFloating(id)) floatWindow(id, winState.floating[id], { persist: false });
+  }
+}
+
+function floatWindow(id, rect, { persist = true } = {}) {
+  const el = winEl(id);
+  if (!el || WINDOWS[id].noFloat) return;
+  const r = rect || el.getBoundingClientRect();
+  const w = Math.max(220, Math.round(r.width)), h = Math.max(120, Math.round(r.height));
+  el.classList.add('floating');
+  el.style.left = Math.round(r.left) + 'px';
+  el.style.top = Math.round(r.top) + 'px';
+  el.style.width = w + 'px';
+  el.style.height = h + 'px';
+  if (persist) { winState.floating[id] = { left: Math.round(r.left), top: Math.round(r.top), width: w, height: h }; saveWinLayout(); }
+  ensureFloatChrome(id);
+  // A floating panel is no longer in the dock flow: make sure its sibling in
+  // the right column reclaims the space.
+  relayoutRightCol();
+  bringToFront(id);
+}
+
+function dockWindow(id) {
+  const el = winEl(id);
+  if (!el) return;
+  el.classList.remove('floating');
+  el.style.left = el.style.top = el.style.width = el.style.height = el.style.zIndex = '';
+  removeFloatChrome(id);
+  delete winState.floating[id];
+  saveWinLayout();
+  relayoutRightCol();
+}
+
+function toggleWindowHidden(id) {
+  const el = winEl(id);
+  if (!el) return;
+  const i = winState.hidden.indexOf(id);
+  if (i >= 0) winState.hidden.splice(i, 1); else winState.hidden.push(id);
+  el.classList.toggle('hidden-window', isHidden(id));
+  saveWinLayout();
+  relayoutRightCol();
+}
+
+// Right column: hierarchy (42%) above inspector (58%). When one is floating
+// or hidden the other takes the whole column. The explorer column and the
+// console strip collapse the same way when they leave their dock.
+function relayoutRightCol() {
+  const col = document.getElementById('right-col');
+  const ws = document.getElementById('workspace');
+  if (!col || !ws) return;
+  const hier = winEl('hierarchy'), insp = winEl('inspector');
+  const hierOut = isFloating('hierarchy') || isHidden('hierarchy');
+  const inspOut = isFloating('inspector') || isHidden('inspector');
+  const set = (el, basis) => { if (el) el.style.flex = basis; };
+  if (hierOut && !inspOut) { set(hier, ''); set(insp, '1 1 0'); }
+  else if (inspOut && !hierOut) { set(hier, '1 1 0'); set(insp, ''); }
+  else { set(hier, ''); set(insp, ''); }
+  // Right column itself gone (both out) -> drop the third grid track.
+  const rightGone = hierOut && inspOut;
+  const filesOut = isFloating('files') || isHidden('files');
+  ws.style.gridTemplateColumns = filesOut
+    ? '0px minmax(0, 1fr) ' + (rightGone ? '0px' : '300px')
+    : '240px minmax(0, 1fr) ' + (rightGone ? '0px' : '300px');
+  // Console strip leaves the center column's flex flow when out.
+  const con = winEl('console');
+  if (con) con.style.flex = (isFloating('console') || isHidden('console')) ? '0 0 0px' : '';
+}
+
+// Floating chrome: a pin button in the header and a resize grip at the corner.
+function ensureFloatChrome(id) {
+  const el = winEl(id), head = winHead(id);
+  if (!el || !head) return;
+  if (!head.querySelector('.win-pin')) {
+    const pin = document.createElement('button');
+    pin.className = 'win-pin';
+    pin.title = '钉回原位';
+    pin.textContent = '钉回';
+    pin.onclick = (e) => { e.stopPropagation(); dockWindow(id); };
+    head.appendChild(pin);
+  }
+  if (!el.querySelector(':scope > .win-resize')) {
+    const grip = document.createElement('div');
+    grip.className = 'win-resize';
+    grip.title = '拖动调整大小';
+    grip.addEventListener('pointerdown', (e) => startResize(id, e));
+    el.appendChild(grip);
+  }
+}
+function removeFloatChrome(id) {
+  const el = winEl(id), head = winHead(id);
+  head?.querySelector('.win-pin')?.remove();
+  el?.querySelector(':scope > .win-resize')?.remove();
+}
+
+let winZ = 900;
+function bringToFront(id) {
+  const el = winEl(id);
+  if (!el || !el.classList.contains('floating')) return;
+  el.style.zIndex = String(++winZ);
+}
+
+function startResize(id, e) {
+  const el = winEl(id);
+  if (!el) return;
+  e.preventDefault();
+  const sx = e.clientX, sy = e.clientY;
+  const sw = el.offsetWidth, sh = el.offsetHeight;
+  const move = (ev) => {
+    el.style.width = Math.max(220, sw + (ev.clientX - sx)) + 'px';
+    el.style.height = Math.max(120, sh + (ev.clientY - sy)) + 'px';
+  };
+  const up = () => {
+    winState.floating[id] = { left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight };
+    saveWinLayout();
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', up);
+  };
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', up);
+}
+
+// Dragging a docked panel's header past a small threshold tears it out; dragging
+// a floating panel's header moves it. Buttons inside the header are excluded.
+function initWindowDragging() {
+  for (const id of Object.keys(WINDOWS)) {
+    if (WINDOWS[id].noFloat) continue;
+    const head = winHead(id);
+    if (!head) continue;
+    head.classList.add('win-drag-handle');
+    head.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      if (e.target.closest('button, input, select, label')) return;
+      const el = winEl(id);
+      const floating = el.classList.contains('floating');
+      const sx = e.clientX, sy = e.clientY;
+      const r = el.getBoundingClientRect();
+      let moved = false;
+      const move = (ev) => {
+        const dx = ev.clientX - sx, dy = ev.clientY - sy;
+        if (!moved && Math.hypot(dx, dy) < 6) return;
+        if (!moved) {
+          moved = true;
+          if (!floating) { floatWindow(id, r); bringToFront(id); }
+        }
+        el.style.left = Math.round(r.left + dx) + 'px';
+        el.style.top = Math.round(r.top + dy) + 'px';
+      };
+      const up = () => {
+        if (moved) {
+          winState.floating[id] = { left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight };
+          saveWinLayout();
+        }
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', up);
+      };
+      window.addEventListener('pointermove', move);
+      window.addEventListener('pointerup', up);
+    });
+  }
+}
+
+function showWindowsMenu() {
+  const btn = document.getElementById('btn-windows');
+  openPopover(btn, (el) => {
+    el.innerHTML = '<div class="popover-title">窗口</div>';
+    for (const [id, w] of Object.entries(WINDOWS)) {
+      const row = document.createElement('button');
+      const hidden = isHidden(id), floating = isFloating(id);
+      row.className = 'popover-row' + (hidden ? '' : ' active');
+      const name = document.createElement('span');
+      name.className = 'pr-name';
+      name.textContent = w.title;
+      const state = document.createElement('span');
+      state.className = 'pr-path';
+      state.textContent = hidden ? '已隐藏' : floating ? '浮动' : '停靠';
+      const toggle = document.createElement('span');
+      toggle.className = 'pr-remove';
+      toggle.textContent = hidden ? '+' : 'x';
+      toggle.title = hidden ? '显示' : '隐藏';
+      toggle.onclick = (ev) => {
+        ev.stopPropagation();
+        if (WINDOWS[id].noFloat && !hidden) { toast(`${w.title} 是主视图，不能隐藏`); return; }
+        toggleWindowHidden(id);
+        closePopover();
+        showWindowsMenu();
+      };
+      row.append(name, state, toggle);
+      row.onclick = () => {
+        closePopover();
+        if (hidden) toggleWindowHidden(id);
+        else if (floating) { bringToFront(id); winEl(id)?.focus(); }
+        else if (!WINDOWS[id].noFloat) { floatWindow(id); bringToFront(id); }
+      };
+      el.appendChild(row);
+    }
+    const sep = document.createElement('div');
+    sep.className = 'ctx-sep';
+    sep.style.cssText = 'height:1px;margin:4px 0;background:var(--border)';
+    const reset = document.createElement('button');
+    reset.className = 'popover-row';
+    reset.innerHTML = '<span class="pr-name">重置布局</span><span class="pr-path">全部钉回原位并显示</span>';
+    reset.onclick = () => {
+      for (const id of Object.keys(WINDOWS)) { if (isFloating(id)) dockWindow(id); if (isHidden(id)) toggleWindowHidden(id); }
+      closePopover();
+    };
+    el.append(sep, reset);
+  });
+}
+
 async function showRecentDirs() {
   const r = await lw().recentWorkspaces();
   const list = r?.ok ? r.value : [];
+  const btn = document.getElementById('btn-recent-dirs');
   if (!list.length) return toast('没有最近的工作目录');
-  const i = prompt('输入序号打开最近的工作目录:\n' + list.map((p, n) => `${n + 1}. ${p}`).join('\n'), '1');
-  if (!i) return;
-  const dir = list[Number(i) - 1];
-  if (!dir) return toast('序号无效');
-  await lw().openWorkspace(dir);
+  openPopover(btn, (el) => {
+    el.innerHTML = '<div class="popover-title">最近的工作空间</div>';
+    for (const p of list) {
+      const row = document.createElement('button');
+      row.className = 'popover-row' + (p === fileState.dir ? ' active' : '');
+      row.title = p;
+      const name = document.createElement('span');
+      name.className = 'pr-name';
+      name.textContent = shortDir(p);
+      const path = document.createElement('span');
+      path.className = 'pr-path';
+      path.textContent = p;
+      const rm = document.createElement('span');
+      rm.className = 'pr-remove';
+      rm.title = '从最近列表移除';
+      rm.textContent = 'x';
+      rm.onclick = async (ev) => {
+        ev.stopPropagation();
+        const res = await lw().removeRecentWorkspace(p);
+        if (res?.ok) row.remove();
+        if (!el.querySelectorAll('.popover-row').length) { el.remove(); toast('最近列表已清空'); }
+      };
+      row.append(name, path, rm);
+      row.onclick = async () => { closePopover(); await lw().openWorkspace(p); };
+      el.appendChild(row);
+    }
+  });
 }
 
 function showNoWorkspace() {
@@ -2197,6 +2507,10 @@ if (new URLSearchParams(location.search).has('selftest')) {
       const [r_, g_, b_] = bg.match(/\d+/g).map(Number);
       r.checks.themeIsNeutralBlack = Math.max(r_, g_, b_) <= 0x12 && Math.abs(r_ - b_) <= 2;
       r.checks.themeAccent = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
+      // Accent is a grey step, not a hue: channels equal (within rounding).
+      const hexToRgb = (h) => { const m = h.replace('#', ''); return [0, 2, 4].map((i) => parseInt(m.slice(i, i + 2), 16)); };
+      const [ar, ag, ab] = hexToRgb(r.checks.themeAccent);
+      r.checks.themeAccentIsNeutral = Math.max(ar, ag, ab) - Math.min(ar, ag, ab) <= 2 && ar > 0x80;
 
       r.ok = Object.entries(r.checks).every(([k, v]) => ['fps', 'themeAccent', 'canvas', 'revision', 'previewEventLog', 'liveError'].includes(k) ? true : (typeof v === 'boolean' ? v : true));
       console.log('SELFTEST ' + JSON.stringify(r));

@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld('loomweave', {
   openWorkspace: (dir) => ipcRenderer.invoke('workspace:open', dir),
   getWorkspace: () => ipcRenderer.invoke('workspace:get'),
   recentWorkspaces: () => ipcRenderer.invoke('workspace:recent'),
+  removeRecentWorkspace: (dir) => ipcRenderer.invoke('workspace:forgetRecent', dir),
   onWorkspaceChanged: (fn) => { const h = (_e, dir) => fn(dir); ipcRenderer.on('workspace:changed', h); return () => ipcRenderer.removeListener('workspace:changed', h); },
 
   // Files (always relative to the workspace root)
