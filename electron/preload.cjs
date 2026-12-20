@@ -51,5 +51,17 @@ contextBridge.exposeInMainWorld('loomweave', {
 
   // Scene persistence: save/load the LoomWeave document as a file in the workspace
   saveDoc: (rel, json) => ipcRenderer.invoke('doc:save', rel, json),
-  loadDoc: (rel) => ipcRenderer.invoke('doc:load', rel)
+  loadDoc: (rel) => ipcRenderer.invoke('doc:load', rel),
+
+  // Panel windows (Blender-style tear-out). A panel opened in its own OS
+  // window runs this same page with ?panel=<id>; it talks to the main window
+  // only through these channels, which the main process relays.
+  panelRole: new URLSearchParams(location.search).get('panel') || null,
+  panelOpen: (id, bounds) => ipcRenderer.invoke('panel:open', id, bounds),
+  panelClose: (id) => ipcRenderer.invoke('panel:close', id),
+  panelFocus: (id) => ipcRenderer.invoke('panel:focus', id),
+  panelSend: (to, msg) => ipcRenderer.send('panel:msg', to, msg),
+  onPanelMsg: (fn) => { const h = (_e, from, msg) => fn(from, msg); ipcRenderer.on('panel:msg', h); return () => ipcRenderer.removeListener('panel:msg', h); },
+  // Main window's screen position (for placing a torn-out panel near its dock).
+  windowPosition: () => ipcRenderer.invoke('window:position'),
 });

@@ -315,6 +315,33 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 /* A dock whose occupant left (floating/hidden) must not leave its border behind. */
 #files.hidden-window, #files.floating { border-right-color: transparent; }
 #console.hidden-window, #console.floating { border-top-color: transparent; }
+
+/* Torn-out panel: its dock hides (the panel lives in its own window now);
+   a dock-preview highlights the dock while the panel window hovers over it. */
+.torn-window { display: none !important; }
+.dock-preview { position: relative; }
+.dock-preview::after {
+  content: ''; position: absolute; pointer-events: none; z-index: 50;
+  background: rgba(200, 200, 200, 0.08); box-shadow: inset 0 0 0 2px var(--accent2);
+}
+/* The hot-zone matches the main process's dockZoneFor(): left 25% for the
+   explorer, bottom 30% of the middle for the console, right 25% for the
+   hierarchy/inspector column, whole column when that is the target. */
+#workspace.dock-preview::after { left: 0; top: 0; bottom: 0; width: 25%; }
+#center-body.dock-preview::after { left: 0; right: 0; bottom: 0; height: 30%; }
+#right-col.dock-preview::after { inset: 0; }
+
+/* Panel window (public/panel.js): one panel fills the window under a
+   frameless title strip that drags the OS window. */
+.panel-mode #app { display: block; height: 100vh; }
+.panel-mode #topbar { -webkit-app-region: drag; user-select: none; }
+.panel-mode #topbar button, .panel-mode #topbar input { -webkit-app-region: no-drag; }
+.panel-mode .panel-header { -webkit-app-region: drag; }
+.panel-mode .panel-header button, .panel-mode .panel-header input, .panel-mode .panel-header select { -webkit-app-region: no-drag; }
+.panel-mode #workspace { position: fixed; inset: 44px 0 0 0; overflow: hidden; display: block; }
+.panel-mode #workspace > .panel, .panel-mode #workspace > .side-section, .panel-mode .panel-reparented { position: absolute; inset: 0; width: auto; height: auto; border: none; flex: none; }
+.panel-mode .tree-item, .panel-mode .file-item, .panel-mode .log-list > * { -webkit-app-region: no-drag; }
+.panel-mode .insp-body { padding: 8px 10px; overflow: auto; }
 .win-pin {
   margin-left: auto; font-size: 11px; padding: 1px 8px; border: 1px solid var(--border2);
   color: var(--muted); background: var(--bg3); border-radius: 3px; cursor: pointer;

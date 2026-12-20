@@ -308,10 +308,124 @@ function createWindow() {
   const selftest = process.argv.includes('--selftest');
   // Keep the preview aligned when the window itself changes size.
   win.on('resize', () => applyPreviewBounds(win));
-  win.on('closed', () => { destroyPreview(); });
+  win.on('closed', () => { destroyPreview(); closeAllPanels(); });
   win.loadFile(path.join(__dirname, '..', 'public', 'index.html'), selftest ? { query: { selftest: '1' } } : undefined);
+  mainWindow = win;
   return win;
 }
+
+// ---- panel windows (Blender-style tear-out) ------------------------------------------
+// A panel dragged out of the main window becomes its own OS window running
+// the same editor page in "panel mode" (?panel=<id>). The panel window owns
+// no state: it renders what the main window broadcasts and sends user
+// actions back. The main process relays messages and watches the panel's
+// position so dragging it back over its dock re-attaches it.
+const PANEL_TITLES = { files: '资源管理器', console: '控制台', hierarchy: '层级', inspector: '检查器' };
+const panels = new Map();   // id -> { win, id }
+let mainWindow = null;
+
+function closeAllPanels() {
+  for (const [id, p] of [...panels]) { try { p.win.destroy(); } catch { /* already gone */ } panels.delete(id); }
+}
+
+function relayToMain(from, msg) {
+  const wc = mainWindow?.webContents;
+  if (wc && !wc.isDestroyed()) wc.send('panel:msg', from, msg);
+}
+function relayToPanel(id, msg) {
+  const wc = panels.get(id)?.win?.webContents;
+  if (wc && !wc.isDestroyed()) wc.send('panel:msg', 'main', msg);
+}
+
+// Electron's window geometry getters return Rectangle / Size / Point
+// objects ({ x, y, width, height }); normalise to pairs so the arithmetic
+// below stays simple.
+const xy = (v) => (Array.isArray(v) ? v : [v.x, v.y]);
+const wh = (v) => (Array.isArray(v) ? v : [v.width, v.height]);
+
+// Dock hot-zone for a panel: the main-window rectangle (screen coordinates)
+// where dropping the panel re-attaches it.
+function dockZoneFor(id) {
+  if (!mainWindow || mainWindow.isDestroyed()) return null;
+  const b = mainWindow.getContentBounds();
+  const [w, h] = [b.width, b.height];
+  const [px, py] = [b.x, b.y];
+  if (id === 'files') return { x: px, y: py, w: Math.round(w * 0.25), h };
+  if (id === 'console') return { x: px + Math.round(w * 0.25), y: py + h - Math.round(h * 0.3), w: Math.round(w * 0.5), h: Math.round(h * 0.3) };
+  return { x: px + w - Math.round(w * 0.25), y: py, w: Math.round(w * 0.25), h };  // hierarchy, inspector
+}
+
+function createPanelWindow(id, bounds) {
+  if (panels.has(id)) { panels.get(id).win.focus(); return; }
+  const win = new BrowserWindow({
+    width: bounds?.width || 360, height: bounds?.height || 480,
+    x: bounds?.left, y: bounds?.top,
+    title: `${PANEL_TITLES[id] || id} - LoomWeave`,
+    icon: path.join(__dirname, '..', 'build', 'icon.ico'),
+    backgroundColor: '#0a0a0a',
+    // Frameless with our own title strip: the panel's header doubles as the
+    // window's drag handle (webkit-app-region), like Blender's floating areas.
+    frame: false,
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false
+    }
+  });
+  win.setMenuBarVisibility(false);
+  attachConsoleLogging(win.webContents, 'panel:' + id);
+  panels.set(id, { win, id });
+  // Tell the main window the panel is live (it hides its docked copy).
+  relayToMain('panel:' + id, { type: 'opened' });
+  // Dragging the panel back over its dock: highlight the zone live and
+  // re-attach when the drag ends inside it.
+  let inZone = false;
+  const checkZone = () => {
+    const z = dockZoneFor(id);
+    if (!z) return;
+    const [wx, wy] = xy(win.getPosition()), [ww, whh] = wh(win.getSize());
+    const cx = wx + ww / 2, cy = wy + whh / 2;
+    const nowIn = cx >= z.x && cx <= z.x + z.w && cy >= z.y && cy <= z.y + z.h;
+    if (nowIn !== inZone) { inZone = nowIn; relayToMain('panel:' + id, { type: 'dock-preview', active: inZone }); win.setBackgroundColor(inZone ? '#2a2a2a' : '#0a0a0a'); }
+  };
+  win.on('move', checkZone);
+  // Electron has no "move end"; a short settle after the last move is it.
+  let settle = null;
+  win.on('move', () => { clearTimeout(settle); settle = setTimeout(() => {
+    if (inZone) { relayToMain('panel:' + id, { type: 'docked' }); closePanel(id); }
+  }, 180); });
+  win.on('closed', () => { panels.delete(id); relayToMain('panel:' + id, { type: 'closed' }); });
+  win.loadFile(path.join(__dirname, '..', 'public', 'index.html'), { query: { panel: id } });
+}
+
+function closePanel(id) {
+  const p = panels.get(id);
+  if (!p) return;
+  try { p.win.destroy(); } catch { /* gone */ }
+  panels.delete(id);
+}
+
+ipcMain.on('panel:msg', (e, to, msg) => {
+  if (to === 'main') {
+    // Sender is a panel; tag with its id so the main window knows who spoke.
+    const from = [...panels.entries()].find(([, p]) => p.win.webContents === e.sender)?.[0];
+    if (from) relayToMain(from, msg);
+    return;
+  }
+  relayToPanel(to, msg);
+});
+ipcHandle('panel:open', (id, bounds) => { createPanelWindow(String(id), bounds); return true; });
+ipcHandle('panel:close', (id) => { closePanel(String(id)); return true; });
+ipcHandle('panel:focus', (id) => { panels.get(String(id))?.win.focus(); return true; });
+// ipcHandle strips the event; the sender is what identifies the window.
+ipcMain.handle('window:position', (e) => {
+  const w = BrowserWindow.fromWebContents(e.sender);
+  if (!w) return { ok: false, error: 'no window' };
+  const b = w.getContentBounds();
+  return { ok: true, value: [b.x, b.y] };
+});
 
 function openDefaultWorkspace() {
   // Default workspace: a real project folder in the user's home, seeded from

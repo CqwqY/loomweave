@@ -442,6 +442,7 @@ function renderTree() {
     if (liveOnly && !e.live && !e.local && !e.pending) return;
     const div = document.createElement('div');
     div.className = 'tree-item' + (e.id === state.selected ? ' selected' : '') + (e.pending ? ' pending-node' : '') + (depth > 0 ? ' child' : '');
+    div.dataset.act = 'select'; div.dataset.id = e.id;
     div.textContent = e.live ? (e.live.object || e.name) : e.name;
     if (e.live) div.title = `项目对象 ${e.live.object} (实时)`;
     else if (liveOnly) div.title = `${e.name} (本地实体，保存后进入场景文档)`;
@@ -1008,6 +1009,9 @@ async function addEntries(rel, depth, container) {
     div.className = 'file-item' + (ent.kind === 'dir' ? ' dir' : '') + (isSel ? ' selected' : '');
     div.dataset.path = ent.path;
     div.dataset.kind = ent.kind;
+    // data-act/data-arg let a torn-out explorer window forward clicks.
+    div.dataset.act = ent.kind === 'dir' ? 'toggleDir' : 'openFile';
+    div.dataset.arg = ent.path;
     div.style.paddingLeft = (depth * 12) + 'px';
     const chev = ent.kind === 'dir' ? `<span class="chev${isOpen ? ' open' : ''}">&#9654;</span>` : '<span class="chev leaf">&#9654;</span>';
     div.innerHTML = `${chev}<span class="ficon">${fileIcon(ent.name, ent.kind, isOpen)}</span><span class="fname" title="${escapeHtml(ent.path)}">${escapeHtml(ent.name)}</span>`;
@@ -1200,6 +1204,10 @@ async function initWorkspace() {
   document.getElementById('btn-windows').onclick = showWindowsMenu;
   initWindowDragging();
   applyWinLayout();
+  lw().onPanelMsg((from, msg) => onPanelAction(from, msg));
+  // Panels torn out in a previous session were closed with the main window;
+  // bring them back as windows so the saved layout means something.
+  for (const id of [...winState.torn]) lw().panelOpen(id, null).then(() => setTimeout(() => broadcastPanel(id), 300));
   lw().onWorkspaceChanged(applyWorkspace);
   lw().onFsChanged(() => scheduleTreeRefresh());
   lw().onPreviewMessage((type, detail) => onPreviewMessage(type, detail));
@@ -1242,15 +1250,14 @@ function openPopover(trigger, build) {
 }
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePopover(); });
 
-// ---- window system (Blender-style: panels can be torn out into floating
-//      windows, resized, hidden and pinned back to their docked slot) ---------
+// ---- window system (Blender-style tear-out into real OS windows) ---------------
 //
-// Docked = the panel's normal CSS grid position. Floating = the panel gets
-// `.floating` (position: fixed) plus inline left/top/width/height, a resize
-// handle at its bottom-right corner and a pin button in its header. The drag
-// handle is the panel's existing header, so no extra chrome is added when
-// docked. Layout is persisted in localStorage so a torn-out panel comes back
-// where the user left it.
+// Docked = the panel's normal CSS grid position. Torn out = the panel is
+// hidden here and re-appears in its own BrowserWindow (same page, ?panel=<id>,
+// see public/panel.js). The main window remains the single owner of state:
+// it broadcasts panel content to the torn-out window and applies the actions
+// that come back. Dragging the panel window back over its dock re-attaches
+// it (the main process watches the window position).
 
 const WINDOWS = {
   files:     { el: 'files',         title: '资源管理器' },
@@ -1260,151 +1267,172 @@ const WINDOWS = {
   hierarchy: { el: 'hierarchy',     title: '层级' },
   inspector: { el: 'inspector',     title: '检查器' },
 };
-const WIN_LAYOUT_KEY = 'lw.windows';
-// Panels that live inside #right-col stack vertically; a hidden one must
-// give its space to its sibling, which the inline flex-bases below handle.
+const WIN_LAYOUT_KEY = 'lw.windows.v2';
 const winState = (() => {
   let saved = null;
   try { saved = JSON.parse(localStorage.getItem(WIN_LAYOUT_KEY) || 'null'); } catch { saved = null; }
-  const base = { floating: {}, hidden: [] };
+  const base = { torn: [], hidden: [] };   // torn: panel ids living in their own window
   return saved && typeof saved === 'object' ? { ...base, ...saved } : base;
 })();
 function saveWinLayout() { try { localStorage.setItem(WIN_LAYOUT_KEY, JSON.stringify(winState)); } catch { /* quota */ } }
 function winEl(id) { return document.getElementById(WINDOWS[id].el); }
 function winHead(id) { return winEl(id)?.querySelector(':scope > .panel-header'); }
-function isFloating(id) { return !!winState.floating[id]; }
+function isTorn(id) { return winState.torn.includes(id); }
 function isHidden(id) { return winState.hidden.includes(id); }
+function isOut(id) { return isTorn(id) || isHidden(id); }
 
-// Apply persisted state on boot (before the first layout pass).
-function applyWinLayout() {
-  for (const id of Object.keys(WINDOWS)) {
-    if (WINDOWS[id].noFloat) continue;
-    const el = winEl(id);
-    if (!el) continue;
-    el.classList.toggle('hidden-window', isHidden(id));
-    if (isFloating(id)) floatWindow(id, winState.floating[id], { persist: false });
-  }
-}
-
-function floatWindow(id, rect, { persist = true } = {}) {
-  const el = winEl(id);
-  if (!el || WINDOWS[id].noFloat) return;
-  const r = rect || el.getBoundingClientRect();
-  const w = Math.max(220, Math.round(r.width)), h = Math.max(120, Math.round(r.height));
-  el.classList.add('floating');
-  el.style.left = Math.round(r.left) + 'px';
-  el.style.top = Math.round(r.top) + 'px';
-  el.style.width = w + 'px';
-  el.style.height = h + 'px';
-  if (persist) { winState.floating[id] = { left: Math.round(r.left), top: Math.round(r.top), width: w, height: h }; saveWinLayout(); }
-  ensureFloatChrome(id);
-  // A floating panel is no longer in the dock flow: make sure its sibling in
-  // the right column reclaims the space.
-  relayoutRightCol();
-  bringToFront(id);
-}
-
-function dockWindow(id) {
-  const el = winEl(id);
-  if (!el) return;
-  el.classList.remove('floating');
-  el.style.left = el.style.top = el.style.width = el.style.height = el.style.zIndex = '';
-  removeFloatChrome(id);
-  delete winState.floating[id];
-  saveWinLayout();
-  relayoutRightCol();
-}
-
-function toggleWindowHidden(id) {
-  const el = winEl(id);
-  if (!el) return;
-  const i = winState.hidden.indexOf(id);
-  if (i >= 0) winState.hidden.splice(i, 1); else winState.hidden.push(id);
-  el.classList.toggle('hidden-window', isHidden(id));
-  saveWinLayout();
-  relayoutRightCol();
-}
-
-// Right column: hierarchy (42%) above inspector (58%). When one is floating
-// or hidden the other takes the whole column. The explorer column and the
-// console strip collapse the same way when they leave their dock.
-function relayoutRightCol() {
-  const col = document.getElementById('right-col');
+// Dock tracks collapse when their occupant leaves (torn out or hidden).
+function relayoutDocks() {
   const ws = document.getElementById('workspace');
-  if (!col || !ws) return;
+  if (!ws) return;
   const hier = winEl('hierarchy'), insp = winEl('inspector');
-  const hierOut = isFloating('hierarchy') || isHidden('hierarchy');
-  const inspOut = isFloating('inspector') || isHidden('inspector');
+  const hierOut = isOut('hierarchy'), inspOut = isOut('inspector');
   const set = (el, basis) => { if (el) el.style.flex = basis; };
   if (hierOut && !inspOut) { set(hier, ''); set(insp, '1 1 0'); }
   else if (inspOut && !hierOut) { set(hier, '1 1 0'); set(insp, ''); }
   else { set(hier, ''); set(insp, ''); }
-  // Right column itself gone (both out) -> drop the third grid track.
   const rightGone = hierOut && inspOut;
-  const filesOut = isFloating('files') || isHidden('files');
+  const filesOut = isOut('files');
   ws.style.gridTemplateColumns = filesOut
     ? '0px minmax(0, 1fr) ' + (rightGone ? '0px' : '300px')
     : '240px minmax(0, 1fr) ' + (rightGone ? '0px' : '300px');
-  // Console strip leaves the center column's flex flow when out.
   const con = winEl('console');
-  if (con) con.style.flex = (isFloating('console') || isHidden('console')) ? '0 0 0px' : '';
+  if (con) con.style.flex = isOut('console') ? '0 0 0px' : '';
 }
 
-// Floating chrome: a pin button in the header and a resize grip at the corner.
-function ensureFloatChrome(id) {
-  const el = winEl(id), head = winHead(id);
-  if (!el || !head) return;
-  if (!head.querySelector('.win-pin')) {
-    const pin = document.createElement('button');
-    pin.className = 'win-pin';
-    pin.title = '钉回原位';
-    pin.textContent = '钉回';
-    pin.onclick = (e) => { e.stopPropagation(); dockWindow(id); };
-    head.appendChild(pin);
+function applyWinLayout() {
+  for (const id of Object.keys(WINDOWS)) {
+    const el = winEl(id);
+    if (!el) continue;
+    el.classList.toggle('hidden-window', isHidden(id));
+    el.classList.toggle('torn-window', isTorn(id));
   }
-  if (!el.querySelector(':scope > .win-resize')) {
-    const grip = document.createElement('div');
-    grip.className = 'win-resize';
-    grip.title = '拖动调整大小';
-    grip.addEventListener('pointerdown', (e) => startResize(id, e));
-    el.appendChild(grip);
+  relayoutDocks();
+}
+
+// Tear a docked panel out into its own window.
+async function tearOut(id) {
+  const el = winEl(id);
+  if (!el || WINDOWS[id].noFloat) return;
+  const r = el.getBoundingClientRect();
+  const wp = await lw().windowPosition();
+  const [sx, sy] = wp?.ok ? wp.value : [0, 0];
+  // Place the new window roughly where the panel was, nudged so it is clear
+  // something was torn off.
+  const bounds = { left: Math.round(sx + r.left + 40), top: Math.round(sy + r.top + 20), width: Math.max(280, Math.round(r.width)), height: Math.max(240, Math.round(r.height)) };
+  if (!winState.torn.includes(id)) winState.torn.push(id);
+  saveWinLayout();
+  applyWinLayout();
+  await lw().panelOpen(id, bounds);
+  // Send the first snapshot right away; 'ready' from the panel triggers
+  // another one once its listener is attached.
+  setTimeout(() => broadcastPanel(id), 150);
+}
+
+function dockBack(id) {
+  winState.torn = winState.torn.filter((x) => x !== id);
+  saveWinLayout();
+  applyWinLayout();
+  lw().panelClose(id);
+  rebuildViews(); renderTree();
+}
+
+function toggleWindowHidden(id) {
+  const i = winState.hidden.indexOf(id);
+  if (i >= 0) winState.hidden.splice(i, 1); else winState.hidden.push(id);
+  saveWinLayout();
+  applyWinLayout();
+}
+
+// ---- panel content mirroring --------------------------------------------------------
+// The torn-out panel draws what we send. Hierarchy / explorer / console go
+// as HTML (they are lists); the inspector goes as structured fields so the
+// user's in-progress input is never clobbered by a re-render.
+function panelContainerHtml(id) {
+  const el = winEl(id);
+  if (!el) return '';
+  if (id === 'console') return `<div class="panel-header">${headHtml(el)}</div><div id="console-body" class="tab-body"><div id="log-list" class="log-list">${document.getElementById('log-list')?.innerHTML || ''}</div></div>`;
+  if (id === 'files') return `<div class="panel-header">${headHtml(el)}</div><div id="file-tree" class="file-tree">${document.getElementById('file-tree')?.innerHTML || ''}</div>`;
+  if (id === 'hierarchy') return `<div class="panel-header">${headHtml(el)}</div><div id="tree" class="tree">${document.getElementById('tree')?.innerHTML || ''}</div>`;
+  return el.innerHTML;
+}
+function headHtml(el) {
+  // Strip interactive children we cannot forward meaningfully (inputs).
+  const h = el.querySelector(':scope > .panel-header');
+  return h ? [...h.childNodes].map((n) => n.nodeType === 3 ? n.textContent : (n.matches?.('button, input, label, .panel-tools') ? '' : n.outerHTML)).join('') : '';
+}
+
+function inspectorPayload() {
+  const id = state.selected;
+  const e = id && doc.entities.get(id);
+  if (!e) return { type: 'inspector', entity: null };
+  const LABELS = { ...FIELD_LABELS };
+  const transform = ['position', 'rotation', 'scale'].map((key) => ({ key, label: LABELS[key] || key, type: 'vec3', value: [...e.transform[key]], fid: `fld_${e.id.slice(4)}_${key}` }));
+  const components = [...e.components.values()].map((c) => ({
+    id: c.id, type: c.type,
+    fields: Object.entries(c.fields).map(([k, v]) => ({ key: k, cid: c.id, label: LABELS[k] || k, value: v, fid: `fld_${c.id.slice(4)}_${k}`, type: typeof v === 'number' ? 'number' : typeof v === 'boolean' ? 'bool' : (typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v) ? 'color' : 'text') }))
+  }));
+  return { type: 'inspector', entity: { id: e.id, name: e.name, live: !!e.live } , transform, components };
+}
+
+function broadcastPanel(id) {
+  if (!isTorn(id)) return;
+  const msg = id === 'inspector' ? inspectorPayload() : { type: 'html', html: panelContainerHtml(id) };
+  lw().panelSend(id, msg);
+}
+function broadcastAllPanels() { for (const id of winState.torn) broadcastPanel(id); }
+
+// Actions from a torn-out panel. Everything mutates the one real document,
+// so undo, the MCP bridge and the viewport all stay consistent.
+function onPanelAction(from, msg) {
+  if (msg.type === 'opened' || msg.type === 'closed') return;   // lifecycle noise
+  if (msg.type === 'ready') { broadcastPanel(from); return; }
+  if (msg.type === 'dock-preview') { dockHighlight(from, !!msg.active); return; }
+  if (msg.type === 'docked') { dockBack(from); return; }
+  if (msg.type === 'dock-request') { dockBack(from); return; }
+  if (msg.type === 'action') { applyPanelAction(from, msg); return; }
+  if (msg.type === 'field') { applyPanelField(msg); return; }
+}
+
+// Dock hot-zone highlight while a torn-out panel hovers over its home. The
+// torn panel itself is hidden, so light up the dock container instead.
+function dockHighlight(id, on) {
+  const target = id === 'files' ? document.getElementById('workspace')
+    : id === 'console' ? document.getElementById('center-body')
+    : document.getElementById('right-col');
+  target?.classList.toggle('dock-preview', on);
+}
+
+function applyPanelAction(from, msg) {
+  const { act, id, arg } = msg;
+  if (act === 'select') { select(id); broadcastAllPanels(); return; }
+  if (act === 'addComponent') { try { doc.addComponent(id, arg); renderInspector(); rebuildViews(); broadcastAllPanels(); } catch (err) { log(err.message, 'err'); } return; }
+  if (act === 'removeComponent') { const e = doc.entities.get(id); if (e) { e.components.delete(arg); renderInspector(); rebuildViews(); broadcastAllPanels(); } return; }
+  if (act === 'openFile') { openFile(arg); return; }
+  if (act === 'toggleDir') { toggleDir(arg); broadcastPanel('files'); return; }
+  if (act === 'clearLog') { document.getElementById('log-list').innerHTML = ''; broadcastPanel('console'); return; }
+}
+
+function applyPanelField(msg) {
+  const e = doc.entities.get(msg.id);
+  if (!e) return;
+  if (msg.key === 'name') { e.name = String(msg.value); renderTree(); broadcastAllPanels(); return; }
+  if (!msg.cid) {
+    // transform: patch one component or the whole vector
+    const key = msg.key;
+    const arr = [...e.transform[key]];
+    if (msg.idx != null) arr[msg.idx] = Number(msg.value); else if (Array.isArray(msg.value)) arr.splice(0, 3, ...msg.value.map(Number));
+    doc.setTransform(e.id, key, arr, { source: 'human' });
+    if (e.live) writeLiveTransform(e.id, key, arr);
+    const o = viewObjects.get(e.id); if (o) { syncObject(o, e); frameSelection(o); }
+  } else {
+    doc.setField(e.id, msg.cid, msg.key, msg.value, { source: 'human' });
   }
-}
-function removeFloatChrome(id) {
-  const el = winEl(id), head = winHead(id);
-  head?.querySelector('.win-pin')?.remove();
-  el?.querySelector(':scope > .win-resize')?.remove();
+  rebuildViews(); broadcastAllPanels();
 }
 
-let winZ = 900;
-function bringToFront(id) {
-  const el = winEl(id);
-  if (!el || !el.classList.contains('floating')) return;
-  el.style.zIndex = String(++winZ);
-}
-
-function startResize(id, e) {
-  const el = winEl(id);
-  if (!el) return;
-  e.preventDefault();
-  const sx = e.clientX, sy = e.clientY;
-  const sw = el.offsetWidth, sh = el.offsetHeight;
-  const move = (ev) => {
-    el.style.width = Math.max(220, sw + (ev.clientX - sx)) + 'px';
-    el.style.height = Math.max(120, sh + (ev.clientY - sy)) + 'px';
-  };
-  const up = () => {
-    winState.floating[id] = { left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight };
-    saveWinLayout();
-    window.removeEventListener('pointermove', move);
-    window.removeEventListener('pointerup', up);
-  };
-  window.addEventListener('pointermove', move);
-  window.addEventListener('pointerup', up);
-}
-
-// Dragging a docked panel's header past a small threshold tears it out; dragging
-// a floating panel's header moves it. Buttons inside the header are excluded.
+// ---- drag-out gesture ------------------------------------------------------------------
+// Dragging a docked panel's header past a small threshold tears it out.
 function initWindowDragging() {
   for (const id of Object.keys(WINDOWS)) {
     if (WINDOWS[id].noFloat) continue;
@@ -1412,33 +1440,13 @@ function initWindowDragging() {
     if (!head) continue;
     head.classList.add('win-drag-handle');
     head.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 || isTorn(id)) return;
       if (e.target.closest('button, input, select, label')) return;
-      const el = winEl(id);
-      const floating = el.classList.contains('floating');
       const sx = e.clientX, sy = e.clientY;
-      const r = el.getBoundingClientRect();
-      let moved = false;
-      const move = (ev) => {
-        const dx = ev.clientX - sx, dy = ev.clientY - sy;
-        if (!moved && Math.hypot(dx, dy) < 6) return;
-        if (!moved) {
-          moved = true;
-          if (!floating) { floatWindow(id, r); bringToFront(id); }
-        }
-        el.style.left = Math.round(r.left + dx) + 'px';
-        el.style.top = Math.round(r.top + dy) + 'px';
-      };
-      const up = () => {
-        if (moved) {
-          winState.floating[id] = { left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight };
-          saveWinLayout();
-        }
-        window.removeEventListener('pointermove', move);
-        window.removeEventListener('pointerup', up);
-      };
+      const move = (ev) => { if (Math.hypot(ev.clientX - sx, ev.clientY - sy) > 8) { teardown(); tearOut(id); } };
+      const teardown = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', teardown); };
       window.addEventListener('pointermove', move);
-      window.addEventListener('pointerup', up);
+      window.addEventListener('pointerup', teardown);
     });
   }
 }
@@ -1449,44 +1457,31 @@ function showWindowsMenu() {
     el.innerHTML = '<div class="popover-title">窗口</div>';
     for (const [id, w] of Object.entries(WINDOWS)) {
       const row = document.createElement('button');
-      const hidden = isHidden(id), floating = isFloating(id);
+      const hidden = isHidden(id), torn = isTorn(id);
       row.className = 'popover-row' + (hidden ? '' : ' active');
-      const name = document.createElement('span');
-      name.className = 'pr-name';
-      name.textContent = w.title;
-      const state = document.createElement('span');
-      state.className = 'pr-path';
-      state.textContent = hidden ? '已隐藏' : floating ? '浮动' : '停靠';
-      const toggle = document.createElement('span');
-      toggle.className = 'pr-remove';
-      toggle.textContent = hidden ? '+' : 'x';
-      toggle.title = hidden ? '显示' : '隐藏';
+      const name = document.createElement('span'); name.className = 'pr-name'; name.textContent = w.title;
+      const st = document.createElement('span'); st.className = 'pr-path'; st.textContent = hidden ? '已隐藏' : torn ? '独立窗口' : '停靠';
+      const toggle = document.createElement('span'); toggle.className = 'pr-remove'; toggle.textContent = hidden ? '+' : 'x'; toggle.title = hidden ? '显示' : '隐藏';
       toggle.onclick = (ev) => {
         ev.stopPropagation();
         if (WINDOWS[id].noFloat && !hidden) { toast(`${w.title} 是主视图，不能隐藏`); return; }
+        if (torn) lw().panelClose(id);
         toggleWindowHidden(id);
-        closePopover();
-        showWindowsMenu();
+        closePopover(); showWindowsMenu();
       };
-      row.append(name, state, toggle);
+      row.append(name, st, toggle);
       row.onclick = () => {
         closePopover();
         if (hidden) toggleWindowHidden(id);
-        else if (floating) { bringToFront(id); winEl(id)?.focus(); }
-        else if (!WINDOWS[id].noFloat) { floatWindow(id); bringToFront(id); }
+        else if (torn) lw().panelFocus(id);
+        else if (!WINDOWS[id].noFloat) tearOut(id);
       };
       el.appendChild(row);
     }
-    const sep = document.createElement('div');
-    sep.className = 'ctx-sep';
-    sep.style.cssText = 'height:1px;margin:4px 0;background:var(--border)';
-    const reset = document.createElement('button');
-    reset.className = 'popover-row';
+    const sep = document.createElement('div'); sep.className = 'ctx-sep'; sep.style.cssText = 'height:1px;margin:4px 0;background:var(--border)';
+    const reset = document.createElement('button'); reset.className = 'popover-row';
     reset.innerHTML = '<span class="pr-name">重置布局</span><span class="pr-path">全部钉回原位并显示</span>';
-    reset.onclick = () => {
-      for (const id of Object.keys(WINDOWS)) { if (isFloating(id)) dockWindow(id); if (isHidden(id)) toggleWindowHidden(id); }
-      closePopover();
-    };
+    reset.onclick = () => { for (const id of [...winState.torn]) dockBack(id); winState.hidden = []; saveWinLayout(); applyWinLayout(); closePopover(); };
     el.append(sep, reset);
   });
 }
@@ -2191,6 +2186,9 @@ function awaitableWorkspace(dir) {
 // Every human-side change is pushed to the hub so MCP clients stay current.
 doc.subscribe((evt) => {
   if (applyingRemote) return;
+  // Torn-out panels mirror whatever the docked DOM shows after this change;
+  // defer one tick so the re-render that follows the event has happened.
+  if (winState.torn.length) setTimeout(broadcastAllPanels, 0);
   if (evt.source === 'ai') return;
   snapshotAndBroadcast('human');
 });
@@ -2401,6 +2399,9 @@ log('LoomWeave 已启动', 'ok');
 initWorkspace();
 initProjectHome();
 bridge.connect();
+// Debug handle for CDP-driven probes (.tmp/*.cjs): module scope is invisible
+// to Runtime.evaluate, so expose the few entry points the probes need.
+window.__lwDebug = { tearOut, dockBack, winState, state, doc, select, WINDOWS };
 
 // Self-test hook: `index.html?selftest=1` runs a functional check and prints a
 // machine-readable line to the console. Electron main captures it and exits

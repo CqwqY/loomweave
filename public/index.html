@@ -188,7 +188,15 @@
   </main>
 </div>
 
-<script src="vendor/three.min.js"></script>
-<script type="module" src="editor.js"></script>
+<script type="module">
+  // Panel windows (?panel=<id>) run the lightweight mirror entry instead of
+  // the full editor: no WebGL, no document, no MCP, and no three.js download.
+  const p = new URLSearchParams(location.search).get('panel');
+  if (!p) await new Promise((res, rej) => { const t = document.createElement('script'); t.src = 'vendor/three.min.js'; t.onload = res; t.onerror = rej; document.body.appendChild(t); });
+  const s = document.createElement('script');
+  s.type = 'module';
+  s.src = p ? 'panel.js' : 'editor.js';
+  document.body.appendChild(s);
+</script>
 </body>
 </html>
