@@ -13,7 +13,12 @@ contextBridge.exposeInMainWorld('loomweave', {
   getWorkspace: () => ipcRenderer.invoke('workspace:get'),
   recentWorkspaces: () => ipcRenderer.invoke('workspace:recent'),
   removeRecentWorkspace: (dir) => ipcRenderer.invoke('workspace:forgetRecent', dir),
+  lastWorkspace: () => ipcRenderer.invoke('workspace:last'),
+  listExamples: () => ipcRenderer.invoke('workspace:examples'),
+  openExample: (name) => ipcRenderer.invoke('workspace:openExample', name),
   onWorkspaceChanged: (fn) => { const h = (_e, dir) => fn(dir); ipcRenderer.on('workspace:changed', h); return () => ipcRenderer.removeListener('workspace:changed', h); },
+  closeWorkspace: () => ipcRenderer.invoke('workspace:close'),
+  onWorkspaceClosed: (fn) => { const h = () => fn(); ipcRenderer.on('workspace:closed', h); return () => ipcRenderer.removeListener('workspace:closed', h); },
 
   // Files (always relative to the workspace root)
   listDir: (rel) => ipcRenderer.invoke('fs:list', rel),

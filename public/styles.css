@@ -550,6 +550,64 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
   background: var(--bg); color: var(--fg);
 }
 .project-home.hidden { display: none; }
+
+/* Workspace home: shown on launch when no workspace was opened explicitly.
+   Covers the whole centre column (viewport + its toolbars) until a folder is opened. */
+.workspace-home {
+  position: absolute; inset: 0; z-index: 40; overflow: auto;
+  background: var(--bg); color: var(--fg);
+  display: flex; align-items: flex-start; justify-content: center;
+  padding: 56px 32px;
+}
+.workspace-home.hidden { display: none; }
+.wh-inner { width: 100%; max-width: 760px; }
+.wh-brand { display: flex; align-items: center; gap: 18px; margin-bottom: 34px; }
+.wh-logo { width: 44px; height: 44px; color: var(--accent); flex: none; }
+.wh-brand h1 { font-size: 28px; font-weight: 600; letter-spacing: 0.02em; margin: 0; line-height: 1.1; }
+.wh-tag { color: var(--muted); font-size: 13px; margin: 6px 0 0; line-height: 1.5; }
+.wh-last {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  border: 1px solid var(--border2); border-radius: var(--radius);
+  background: var(--bg2); padding: 14px 18px; margin-bottom: 30px;
+}
+.wh-last.hidden { display: none; }
+.wh-last-text { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+.wh-last-btn {
+  font-family: Consolas, "Courier New", monospace; font-size: 13px; color: var(--fg);
+  background: transparent; border: none; padding: 0; text-align: left; cursor: pointer;
+  max-width: 520px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.wh-last-btn:hover { color: var(--accent); text-decoration: underline; }
+.wh-last .wh-open {
+  flex: none; font-size: 12px; padding: 5px 14px; border-radius: var(--radius);
+  background: var(--accent2); color: #0a0a0a; border: 1px solid var(--accent2); font-weight: 600; cursor: pointer;
+}
+.wh-last .wh-open:hover { background: #ffffff; }
+.wh-section { margin-bottom: 30px; }
+.wh-section-head { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 12px; }
+.wh-section h2 { font-size: 13px; font-weight: 600; color: var(--muted); letter-spacing: 0.06em; text-transform: uppercase; margin: 0; }
+.wh-add {
+  font-size: 12px; padding: 5px 12px; border-radius: var(--radius); cursor: pointer;
+  border: 1px dashed var(--border2); background: transparent; color: var(--fg);
+}
+.wh-add:hover { border-color: var(--accent); color: var(--accent); border-style: solid; }
+.wh-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+.wh-card {
+  display: flex; flex-direction: column; align-items: stretch; text-align: left; gap: 4px;
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg2);
+  padding: 12px 14px; cursor: pointer; color: var(--fg); position: relative; min-height: 72px;
+}
+.wh-card:hover { border-color: var(--accent); background: var(--bg3); }
+.wh-card-name { font-size: 14px; font-weight: 600; padding-right: 22px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wh-card-path { font-family: Consolas, "Courier New", monospace; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wh-card-desc { font-size: 12px; color: var(--muted); line-height: 1.5; }
+.wh-card .wh-remove {
+  position: absolute; top: 8px; right: 8px; width: 18px; height: 18px; line-height: 18px;
+  border-radius: 3px; color: var(--dim); font-size: 12px; text-align: center; cursor: pointer;
+}
+.wh-card .wh-remove:hover { color: var(--err); background: var(--bg4); }
+.wh-empty, .wh-note { font-size: 12px; color: var(--muted); margin: 6px 0 0; }
+.wh-empty.hidden { display: none; }
 .project-home h1 { font-size: 20px; font-weight: 600; margin-bottom: 8px; }
 .project-home .lead { color: var(--muted); max-width: 720px; font-size: 13px; line-height: 1.6; margin-bottom: 20px; }
 .ph-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; max-width: 760px; }

@@ -6,11 +6,12 @@
 // gameplay object is registered with mount() so the editor can select it,
 // nudge it and read/write its declared fields live.
 import * as THREE from 'three';
-import { buildWorld, registerSystem } from './loomweave-runtime.js';
+import { buildWorld, registerSystem, worldAabb } from './loomweave-runtime.js';
 import { Player } from './player.js';
 import { Weapon } from './weapon.js';
 import { Enemy } from './enemy.js';
 import { createHud, removeHud } from './hud.js';
+import { createSky } from './sky.js';
 
 export { THREE };
 
@@ -34,9 +35,9 @@ export async function mount({ mount, THREE: T_FROM_HOST } = {}) {
   document.body.appendChild(renderer.domElement);
 
   const scene = new T.Scene();
-  scene.background = new T.Color(0x070707);
-  scene.fog = new T.Fog(0x070707, 30, 70);
-  const camera = new T.PerspectiveCamera(72, innerWidth / innerHeight, 0.05, 200);
+  // The sky dome provides the background; a flat scene.background / fog would
+  // fight it, so both are cleared by createSky().
+  const camera = new T.PerspectiveCamera(72, innerWidth / innerHeight, 0.05, 500);
 
   scene.add(new T.HemisphereLight(0x8a8a8a, 0x1a1a1a, 0.55));
   const sun = new T.DirectionalLight(0xfff1d6, 1.1);
@@ -60,7 +61,6 @@ export async function mount({ mount, THREE: T_FROM_HOST } = {}) {
   doc = doc || fallbackDocument();
 
   const enemies = [];
-  const solids = [];
   const spawnPoints = [];
 
   // Script systems: entities carrying { Script: { script: 'scripts/enemy.js' } }
@@ -69,7 +69,9 @@ export async function mount({ mount, THREE: T_FROM_HOST } = {}) {
   registerSystem('scripts/spawner.js', (e) => { spawnPoints.push(e); return e; });
 
   const built = buildWorld(doc, { THREE: T, scene, register });
-  for (const s of built.solids) solids.push({ box: aabb(s.mesh), mesh: s.mesh });
+  // Collider list is shared by reference with the runtime so toggling a
+  // mesh's "solid" field adds/removes it live.
+  const solids = built.solids;
 
   // Enemies come from spawner entities in the document when present, else
   // from the built-in layout so the game is playable without a document.
@@ -94,10 +96,11 @@ export async function mount({ mount, THREE: T_FROM_HOST } = {}) {
   }
 
   // ---- systems --------------------------------------------------------------
+  const sky = createSky({ THREE: T, scene });
   const hud = createHud(document);
   const player = new Player({ THREE: T, camera, scene, solids, dom: renderer.domElement });
   player.spawn(0, 14);
-  const weapon = new Weapon({ THREE: T, camera, scene, solids, targets: () => enemies, dom: renderer.domElement });
+  const weapon = new Weapon({ THREE: T, camera, scene, solids, targets: () => enemies, dom: renderer.domElement, locked: () => player.locked });
   weapon.onRecoil = (d) => { player.pitch = Math.min(Math.PI / 2 - 0.01, player.pitch + d); };
   let kills = 0;
   weapon.onShot = (r) => { if (r.kind === 'enemy') hud.message('命中', 0.5); };
@@ -183,24 +186,35 @@ export async function mount({ mount, THREE: T_FROM_HOST } = {}) {
   player.attach();
   weapon.attach();
 
-  // Live-field protocol for LoomWeave: each registered gameplay object
-  // declares what is editable; the inspector and AI suggestions write through.
+  // Live-field protocol for LoomWeave. Each registered object decides what
+  // is editable: gameplay objects (player / weapon / enemies / sky) through
+  // their own fieldSchema(), level meshes through the protocol the runtime
+  // attached in userData. The inspector and AI suggestions write through.
   function fieldOwner(id) {
+    if (id === 'sky') return sky;
     if (id.startsWith('ent_enemy_')) return enemies.find((en) => en.id === id);
     if (id === 'player') return player;
     if (id === 'weapon') return weapon;
-    return null;
+    const o = objects[id];
+    return o?.userData?.fields || null;
   }
   const fields = (id) => fieldOwner(id)?.fieldSchema() || [];
   const getField = (id, key) => { const o = fieldOwner(id); return o ? o.get(key) : undefined; };
   const setField = (id, key, value) => { const o = fieldOwner(id); return o ? o.set(key, value) !== false : false; };
+  // After the editor moves a level mesh through the handle, its collider must
+  // follow. Recompute every solid's AABB from the live mesh transform.
+  function syncColliders() {
+    for (const s of solids) if (s.box) s.box = worldAabb(T, s.mesh);
+    return solids.length;
+  }
 
-  // Register the player and weapon as objects too (invisible handles) so the
-  // hierarchy lists them with their editable fields.
+  // Register the player, weapon and sky as objects too (invisible handles)
+  // so the hierarchy lists them with their editable fields.
   const playerHandle = new T.Object3D();
   const weaponHandle = new T.Object3D();
   register('player', playerHandle);
   register('weapon', weaponHandle);
+  register('sky', sky.mesh);
 
   addEventListener('resize', () => {
     renderer.setSize(innerWidth, innerHeight);
@@ -240,12 +254,13 @@ export async function mount({ mount, THREE: T_FROM_HOST } = {}) {
       if (state === 'armed') player.applyCamera();
     }
     playerHandle.position.copy(camera.position);
+    sky.update(camera);
     hud.tick(dt);
     renderer.render(scene, camera);
   });
 
   // The hand-off. Everything the editor does goes through these references.
-  const handle = { mode: '3d', scene, camera, renderer, objects, raycast, THREE: T, fields, getField, setField, setRunning, isPlaying };
+  const handle = { mode: '3d', scene, camera, renderer, objects, raycast, THREE: T, fields, getField, setField, setRunning, isPlaying, syncColliders };
   if (linked) mount(handle);
   return handle;
 
@@ -256,13 +271,6 @@ export async function mount({ mount, THREE: T_FROM_HOST } = {}) {
     const hit = rc.intersectObjects(list, false)[0];
     return hit ? hit.object.name : null;
   }
-}
-
-// World AABB of a mesh (the game collides against this, not the raw geometry).
-function aabb(mesh) {
-  mesh.updateWorldMatrix(true, false);
-  const b = new THREE.Box3().setFromObject(mesh);
-  return { min: b.min.toArray(), max: b.max.toArray() };
 }
 
 // Minimal playable level when no scene document is present (standalone run

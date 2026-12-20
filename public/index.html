@@ -16,6 +16,7 @@
         <span id="project-name" class="ws-name muted">未打开</span>
         <button id="btn-open-dir" title="打开工作目录">打开</button>
         <button id="btn-recent-dirs" title="最近的工作目录">最近</button>
+        <button id="btn-workspace-home" title="关闭当前工作空间，回到工作空间主页">主页</button>
       </div>
     </div>
     <div class="tb-right">
@@ -62,6 +63,34 @@
         </span>
       </div>
       <div id="center-body">
+        <section id="workspace-home" class="workspace-home hidden" aria-label="工作空间主页">
+          <div class="wh-inner">
+            <div class="wh-brand">
+              <svg class="wh-logo" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 10 C 12 10, 20 22, 28 22 M4 22 C 12 22, 20 10, 28 10" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+              <div>
+                <h1>LoomWeave</h1>
+                <p class="wh-tag">人与 AI 协同的 Three.js 编辑器。打开一个工作空间，或从示例开始。</p>
+              </div>
+            </div>
+            <div id="wh-last" class="wh-last hidden">
+              <div class="wh-last-text">上次打开的工作空间<button id="wh-last-open" class="wh-last-btn" title="打开上次的工作空间"></button></div>
+              <button id="wh-last-go" class="wh-open" title="打开上次的工作空间">打开</button>
+            </div>
+            <div class="wh-section">
+              <div class="wh-section-head">
+                <h2>最近的工作空间</h2>
+                <button id="wh-add" class="wh-add" title="选择一个文件夹作为工作空间">+ 添加工作空间</button>
+              </div>
+              <div id="wh-recent" class="wh-grid"></div>
+              <p id="wh-recent-empty" class="wh-empty hidden">还没有打开过工作空间。</p>
+            </div>
+            <div class="wh-section">
+              <h2>示例项目</h2>
+              <div id="wh-examples" class="wh-grid"></div>
+              <p class="wh-note">示例会复制到用户目录下的 LoomWeave 文件夹，文件归你所有，可随意修改。</p>
+            </div>
+          </div>
+        </section>
         <section id="viewport-panel" class="center-pane">
           <div id="view-toolbar" class="view-toolbar">
             <div class="seg" id="mode-seg">

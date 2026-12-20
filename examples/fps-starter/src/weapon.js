@@ -5,13 +5,14 @@ const MAG = 30;
 const RELOAD = 1.6;
 
 export class Weapon {
-  constructor({ THREE, camera, scene, solids, targets, dom, config }) {
+  constructor({ THREE, camera, scene, solids, targets, dom, config, locked }) {
     this.T = THREE;
     this.camera = camera;
     this.scene = scene;
     this.solids = solids;
     this.targets = targets;     // () => array of live enemies
     this.dom = dom;
+    this.locked = locked || (() => true);   // pointer is locked (game owns it)
     this.cfg = { damage: 25, fireInterval: 0.11, spread: 0.012, recoil: 0.018, range: 120, ...config };
     this.ammo = MAG;
     this.mag = MAG;
@@ -52,25 +53,25 @@ export class Weapon {
 
   attach() {
     this._onDown = (e) => {
-      if (!this.enabled) return;
+      if (!this.enabled || !this.locked()) return;
       if (e.button !== 0) return;
       this.firing = true;
       this.tryFire();
     };
     this._onUp = () => { this.firing = false; };
     this._onKey = (e) => {
-      if (!this.enabled) return;
-      if (e.code === 'KeyR') this.reload();
+      if (!this.enabled || !this.locked()) return;
+      if (e.code === 'KeyR') { e.preventDefault(); this.reload(); }
     };
     this.dom.addEventListener('pointerdown', this._onDown);
     this.dom.addEventListener('pointerup', this._onUp);
-    this.dom.addEventListener('keydown', this._onKey);
+    window.addEventListener('keydown', this._onKey);
   }
 
   detach() {
     this.dom.removeEventListener('pointerdown', this._onDown);
     this.dom.removeEventListener('pointerup', this._onUp);
-    this.dom.removeEventListener('keydown', this._onKey);
+    window.removeEventListener('keydown', this._onKey);
   }
 
   reload() {

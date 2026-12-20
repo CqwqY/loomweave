@@ -16,6 +16,9 @@ let hub = null;
 // contains the app when running from source; a packaged build starts empty
 // and asks the user to open one.
 const ws = new Workspace({
+  // Self-test: scratch recent list so throwaway folders never show up in the
+  // user's home page / "最近" menu.
+  recentFile: process.argv.includes('--selftest') ? path.join(os.tmpdir(), 'loomweave-selftest-recent.json') : undefined,
   onChange: (dir, evt) => {
     for (const w of BrowserWindow.getAllWindows()) {
       if (evt) w.webContents.send('fs:changed', evt);
@@ -48,7 +51,36 @@ ipcHandle('workspace:pick', async () => {
   if (r.canceled || !r.filePaths?.length) return null;
   return ws.open(r.filePaths[0]);
 });
+// Last workspace opened in a previous session (the most recent entry), or
+// null when there is none or the folder no longer exists.
+ipcHandle('workspace:last', () => {
+  const first = ws.recent()[0];
+  if (!first || !fs.existsSync(first)) return null;
+  return first;
+});
+// Open a bundled example: seeded into ~/LoomWeave/<name> once, then opened
+// like any other folder so the user owns (and can edit) the files.
+ipcHandle('workspace:openExample', (_e, name) => {
+  const safe = String(name || '').replace(/[^a-z0-9_-]+/gi, '');
+  const src = path.join(__dirname, '..', 'examples', safe);
+  if (!safe || !fs.existsSync(src)) throw new Error('unknown example: ' + name);
+  const dst = path.join(os.homedir(), 'LoomWeave', safe);
+  if (!fs.existsSync(dst)) fs.cpSync(src, dst, { recursive: true });
+  return ws.open(dst);
+});
+ipcHandle('workspace:examples', () => {
+  const dir = path.join(__dirname, '..', 'examples');
+  try { return fs.readdirSync(dir).filter((n) => fs.existsSync(path.join(dir, n, 'loomweave.project.json'))); } catch { return []; }
+});
 ipcHandle('workspace:open', (dir) => ws.open(dir));
+// Close the current workspace without quitting: the editor shows its home
+// page. Broadcast separately from workspace:changed (dir === null).
+ipcHandle('workspace:close', async () => {
+  await project.stop().catch(() => {});
+  ws.close();
+  for (const w of BrowserWindow.getAllWindows()) w.webContents.send('workspace:closed');
+  return true;
+});
 ipcHandle('workspace:get', () => ws.root);
 ipcHandle('workspace:recent', () => ws.recent());
 ipcHandle('workspace:forgetRecent', (_e, dir) => ws.forgetRecent(String(dir || '')));
@@ -513,8 +545,13 @@ function openDefaultWorkspace() {
     fs.cpSync(path.join(__dirname, '..', 'examples', example), tmp, { recursive: true });
     defaultWs = tmp;
   }
-  if (fs.existsSync(defaultWs) && fs.statSync(defaultWs).isDirectory()) {
-    ws.open(defaultWs).catch(() => {});
+  // An explicit workspace (env / selftest) opens directly. A plain launch
+  // shows the home page instead: the user picks the last workspace, a recent
+  // one, a bundled example or a new folder. Nothing is opened behind their back.
+  if (process.env.LOOMWEAVE_WORKSPACE || process.argv.includes('--selftest')) {
+    if (fs.existsSync(defaultWs) && fs.statSync(defaultWs).isDirectory()) {
+      ws.open(defaultWs).catch(() => {});
+    }
   }
 }
 

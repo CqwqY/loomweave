@@ -9,10 +9,13 @@ const MAX_RECENT = 10;
 const RECENT_FILE = path.join(os.homedir(), '.loomweave', 'recent-workspaces.json');
 
 class Workspace {
-  constructor({ onChange } = {}) {
+  constructor({ onChange, recentFile } = {}) {
     this.root = null;
     this.watcher = null;
     this.onChange = onChange || (() => {});
+    // The self-test opens throwaway folders; it must not pollute the user's
+    // recent list, so it gets its own (scratch) file.
+    this.recentFile = recentFile || RECENT_FILE;
   }
 
   async open(dir) {
@@ -165,7 +168,7 @@ class Workspace {
   }
 
   recent() {
-    try { return JSON.parse(fs.readFileSync(RECENT_FILE, 'utf8')); } catch { return []; }
+    try { return JSON.parse(fs.readFileSync(this.recentFile, 'utf8')); } catch { return []; }
   }
 
   _pushRecent(abs) {
@@ -183,8 +186,8 @@ class Workspace {
   }
 
   _writeRecent(list) {
-    fs.mkdirSync(path.dirname(RECENT_FILE), { recursive: true });
-    fs.writeFileSync(RECENT_FILE, JSON.stringify(list), 'utf8');
+    fs.mkdirSync(path.dirname(this.recentFile), { recursive: true });
+    fs.writeFileSync(this.recentFile, JSON.stringify(list), 'utf8');
   }
 }
 

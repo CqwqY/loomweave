@@ -71,6 +71,13 @@ contextBridge.executeInMainWorld({
         if (!h || typeof h.isPlaying !== 'function') return null;
         try { return !!h.isPlaying(); } catch { return null; }
       },
+      // After the editor moved a live object, let the project re-derive
+      // whatever depends on transforms (colliders, spawn points, ...).
+      syncColliders: () => {
+        const h = window.__lw;
+        if (!h || typeof h.syncColliders !== 'function') return null;
+        try { return h.syncColliders(); } catch { return null; }
+      },
       // Test hook: is an element with this id currently shown (not display:none)?
       evalHudVisible: (id) => {
         const el = document.getElementById(String(id || 'fps-hud'));

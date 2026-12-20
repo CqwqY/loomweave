@@ -1287,7 +1287,7 @@ async function renameFile(path) {
 async function initWorkspace() {
   const cur = await lw().getWorkspace();
   if (cur?.ok && cur.value) await applyWorkspace(cur.value);
-  else showNoWorkspace();
+  else { showNoWorkspace(); showWorkspaceHome(); }
   document.getElementById('btn-open-dir').onclick = openWorkspaceDialog;
   document.getElementById('btn-recent-dirs').onclick = showRecentDirs;
   document.getElementById('btn-windows').onclick = showWindowsMenu;
@@ -1300,6 +1300,26 @@ async function initWorkspace() {
   const torn = [...winState.torn];
   if (torn.length) restorePanelsPrompt(torn);
   lw().onWorkspaceChanged(applyWorkspace);
+  lw().onWorkspaceClosed(async () => {
+    // Back to the home page: stop the project, drop the document and the
+    // file tree, keep the window layout. Nothing is written to disk.
+    await stopPreview({ silent: true });
+    fileState.dir = null;
+    select(null);
+    applyingRemote = true;
+    doc.beginAction('closeWorkspace', { silent: true });
+    for (const id of [...doc.entities.keys()]) doc.removeEntity(id);
+    doc.endAction();
+    applyingRemote = false;
+    doc.load({ entities: [], root: { world: [], ui: [] } });
+    rebuildViews(); renderTree(); refreshPending();
+    showNoWorkspace();
+    live.scenes = []; live.config = null; live.origin = null;
+    renderProjectHome();
+    showWorkspaceHome();
+    log('已关闭工作空间', '');
+  });
+  document.getElementById('btn-workspace-home').onclick = () => { if (fileState.dir) lw().closeWorkspace(); else showWorkspaceHome(); };
   lw().onFsChanged(() => scheduleTreeRefresh());
   lw().onPreviewMessage((type, detail) => onPreviewMessage(type, detail));
 }
@@ -1670,13 +1690,96 @@ async function showRecentDirs() {
 function showNoWorkspace() {
   fileState.dir = null;
   document.getElementById('project-name').textContent = '未打开';
+  // No folder: no document either. The boot seed (Floor/Hero) is a placeholder
+  // for an open workspace and must not linger in the hierarchy.
+  applyingRemote = true;
+  doc.load({ entities: [], root: { world: [], ui: [] } });
+  applyingRemote = false;
+  select(null);
+  rebuildViews(); renderTree(); refreshPending();
   renderFiles();
+}
+
+// ---- workspace home ---------------------------------------------------------------------
+// Shown on a plain launch (no explicit workspace). A full-page surface over
+// the centre column: the last workspace, every recent one (open / remove),
+// the bundled examples and "add workspace". Picking anything opens it and
+// the home disappears; closing a workspace brings it back.
+const EXAMPLE_NOTES = {
+  'three-starter': '最小 Three.js 场景：Floor / Hero / Ring，含 LoomWeave 运行时与 Script 组件。',
+  'fps-starter': '可玩的第一人称纵切：关卡由场景文档驱动，玩家 / 武器 / 敌人参数可在检查器直改。'
+};
+function hideWorkspaceHome() { document.getElementById('workspace-home').classList.add('hidden'); pushOverlayState(); }
+async function showWorkspaceHome() {
+  const home = document.getElementById('workspace-home');
+  home.classList.remove('hidden');
+  pushOverlayState();
+  // Last workspace = most recent entry that still exists on disk.
+  const last = await lw().lastWorkspace().then((r) => (r?.ok ? r.value : null)).catch(() => null);
+  const lastBox = document.getElementById('wh-last');
+  const lastBtn = document.getElementById('wh-last-open');
+  const lastGo = document.getElementById('wh-last-go');
+  lastBox.classList.toggle('hidden', !last);
+  if (last) {
+    lastBtn.textContent = last;
+    lastBtn.title = last;
+    lastBtn.onclick = () => openFromHome(last);
+    lastGo.onclick = () => openFromHome(last);
+  }
+  document.getElementById('wh-add').onclick = openWorkspaceDialog;
+  await renderRecentCards();
+  await renderExampleCards();
+}
+async function openFromHome(dir) {
+  const r = await lw().openWorkspace(dir);
+  if (!r?.ok) { toast('无法打开工作空间: ' + (r?.error || '')); return false; }
+  return true;
+}
+async function renderRecentCards() {
+  const grid = document.getElementById('wh-recent');
+  const empty = document.getElementById('wh-recent-empty');
+  const list = await lw().recentWorkspaces().then((r) => (r?.ok ? r.value : [])).catch(() => []);
+  grid.innerHTML = '';
+  // A card per workspace that still exists; stale folders are skipped (the
+  // user can still remove them from the "最近" popover in the top bar).
+  for (const p of list) {
+    const card = document.createElement('button');
+    card.className = 'wh-card';
+    card.title = p;
+    const name = document.createElement('span'); name.className = 'wh-card-name'; name.textContent = shortDir(p) || p;
+    const path = document.createElement('span'); path.className = 'wh-card-path'; path.textContent = p;
+    const rm = document.createElement('span'); rm.className = 'wh-remove'; rm.textContent = 'x'; rm.title = '从最近列表移除';
+    rm.onclick = async (ev) => { ev.stopPropagation(); await lw().removeRecentWorkspace(p); renderRecentCards(); };
+    card.append(name, path, rm);
+    card.onclick = () => openFromHome(p);
+    grid.appendChild(card);
+  }
+  empty.classList.toggle('hidden', grid.children.length > 0);
+}
+async function renderExampleCards() {
+  const grid = document.getElementById('wh-examples');
+  const names = await lw().listExamples().then((r) => (r?.ok ? r.value : [])).catch(() => []);
+  grid.innerHTML = '';
+  for (const n of names) {
+    const card = document.createElement('button');
+    card.className = 'wh-card';
+    card.title = `复制到用户目录并打开：${n}`;
+    const name = document.createElement('span'); name.className = 'wh-card-name'; name.textContent = n;
+    const desc = document.createElement('span'); desc.className = 'wh-card-desc'; desc.textContent = EXAMPLE_NOTES[n] || '内置示例项目。';
+    card.append(name, desc);
+    card.onclick = async () => {
+      const r = await lw().openExample(n);
+      if (!r?.ok) toast('无法打开示例: ' + (r?.error || ''));
+    };
+    grid.appendChild(card);
+  }
 }
 
 function shortDir(p) { return p ? p.split(/[\\/]/).pop() : ''; }
 
 async function applyWorkspace(dir) {
   fileState.dir = dir;
+  hideWorkspaceHome();
   fileState.expanded = new Set(['']);
   const nameEl = document.getElementById('project-name');
   nameEl.textContent = dir;
@@ -1738,7 +1841,13 @@ function renderProjectHome() {
   overlayCanvas.style.display = hasOpen ? 'block' : 'none';
   schedulePreviewLayout();
   list.innerHTML = '';
-  if (!fileState.dir) { list.innerHTML = '<p class="ph-empty">先打开一个工作目录。</p>'; return; }
+  if (!fileState.dir) {
+    // No workspace: the workspace home covers the centre column; the project
+    // home has nothing to list and must not stack underneath it.
+    home.classList.add('hidden');
+    document.getElementById('preview-host').classList.add('hidden');
+    return;
+  }
   if (!live.scenes.length) {
     list.innerHTML = '<p class="ph-empty">没有从 import 图里识别到场景（需要 new THREE.Scene / WebGLRenderer / getContext("2d") 等特征）。可在下方手动新建或链接入口。</p>';
     return;
@@ -1893,7 +2002,7 @@ async function writeLiveTransform(entityId, key, arr) {
   const e = doc.entities.get(entityId);
   if (!e?.live) return false;
   const ok = await liveExec('write', e.live.object, key === 'position' ? { position: arr } : key === 'rotation' ? { rotation: arr } : { scale: arr });
-  if (ok) { await liveExec('redraw'); log(`写入项目对象 ${e.live.object}.${key}`, 'ok'); }
+  if (ok) { liveExec('syncColliders'); log(`写入项目对象 ${e.live.object}.${key}`, 'ok'); }
   // World-space outline edges depend on the object's matrix; re-read them so
   // the selection outline follows a rotation/scale (position needs no refresh).
   if (ok && key !== 'position' && state.selected === entityId) refreshLiveEdges(e);
@@ -2064,7 +2173,7 @@ function endLiveDrag() {
   doc.endAction();
   // One undo step for the whole gesture (the per-move writes were silent).
   if (ent && last) doc.recordFieldStep(eid, 'transform', 'position', [...origin.toArray()], [...last]);
-  if (ent) { log(`移动项目对象 ${ent.live.object}`, 'ok'); select(ent.id); }
+  if (ent) { liveExec('syncColliders'); log(`移动项目对象 ${ent.live.object}`, 'ok'); select(ent.id); }
 }
 
 // Pointer input for the live viewport arrives from the project's BrowserView
@@ -2454,10 +2563,14 @@ async function writeLiveField(evt) {
   const e = doc.entities.get(evt.entityId);
   if (!e?.live) return;
   const comp = e.components.get(evt.componentId);
-  if (!comp || comp.type !== 'LiveFields') return;
+  if (!comp) return;
+  // The project is asked for every component's field, not only the mirrored
+  // "LiveFields" one: a document MeshRenderer.color on a live wall maps to
+  // the wall mesh's own color field. A project without that field answers
+  // null and the document value simply stays editor-side.
   const value = comp.fields[evt.path];
   const back = await liveExec('writeField', e.live.object, evt.path, value);
-  if (back === null) { log(`项目拒绝写入字段 ${e.name}.${evt.path}`, 'err'); return; }
+  if (back === null) return;
   // The project may normalise the value; keep our copy identical to its.
   if (back !== value) {
     applyingRemote = true;
@@ -2774,6 +2887,11 @@ if (new URLSearchParams(location.search).has('selftest')) {
       // delete touch real paths, and path escape is refused.
       r.checks.workspaceIsRealDir = typeof fileState.dir === 'string' && fileState.dir.length > 2;
       r.checks.projectNameShowsDir = document.getElementById('project-name').textContent === fileState.dir;
+      // Workspace home is hidden while a folder is open; the recent list
+      // includes this workspace and the examples list is non-empty.
+      r.checks.workspaceHomeHiddenWhenOpen = document.getElementById('workspace-home').classList.contains('hidden');
+      r.checks.workspaceRecentHasCurrent = (await lw().recentWorkspaces()).value?.[0] === fileState.dir;
+      r.checks.workspaceExamplesListed = (await lw().listExamples()).value?.includes('fps-starter') === true;
       await renderFiles();
       r.checks.fileExplorerRenders = document.querySelectorAll('#file-tree .file-item').length >= 1;
       r.checks.fileExplorerIcons = document.querySelectorAll('#file-tree .ficon svg').length >= 1;
@@ -2881,6 +2999,25 @@ if (new URLSearchParams(location.search).has('selftest')) {
         const idle = await liveExec('setRunning', false);
         r.checks.fpsBackToIdle = idle === 'idle' && (await liveExec('isPlaying')) === false;
         r.checks.fpsEnemiesResetOnIdle = JSON.stringify((await liveExec('read', doc.entities.get(enemyId).live.object)).position) === JSON.stringify(e0.position);
+        // Level meshes are editable too: a wall's color / solid flags write
+        // straight to the running project, and toggling solid changes the
+        // collider count the player collides against.
+        const wallE = [...doc.entities.values()].find((e) => e.live && e.liveSchema?.solid);
+        r.checks.fpsMeshFieldsMirrored = !!wallE;
+        const wallId = wallE.live.object;
+        const colorBefore = await liveExec('writeField', wallId, 'color', '#ff0000');
+        r.checks.fpsMeshColorWrites = colorBefore === '#ff0000';
+        await liveExec('writeField', wallId, 'color', '#2b2b2b');
+        const solidBefore = await liveExec('syncColliders');
+        await liveExec('writeField', wallId, 'solid', false);
+        const solidAfter = await liveExec('syncColliders');
+        await liveExec('writeField', wallId, 'solid', true);
+        r.checks.fpsSolidTogglesCollider = Number(solidBefore) === Number(solidAfter) + 1;
+        // Sky dome: registered, editable, follows the camera.
+        const skyDesc = await liveExec('describe', 'sky');
+        r.checks.fpsSkyEditable = Array.isArray(skyDesc) && skyDesc.some((f) => f.key === 'horizon');
+        const skyTop = await liveExec('writeField', 'sky', 'top', '#112233');
+        r.checks.fpsSkyWrites = skyTop === '#112233';
       } else {
       // A project without setRunning (three-starter) gets no play control:
       // play is strictly a logic-run toggle, never a scene toggle.

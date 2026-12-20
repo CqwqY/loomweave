@@ -74,15 +74,19 @@ export class Player {
   }
 
   attach() {
-    const el = this.dom;
+    // Keys are bound on window, not on the canvas: a <canvas> is not focusable
+    // without tabindex, so inside LoomWeave the focus stays on whatever was
+    // last clicked and a canvas-scoped listener would never see WASD.
     this._onKeyDown = (e) => {
-      if (!this.enabled) return;
+      if (!this.enabled || !this.locked) return;
+      // Never let the page scroll / quick-find react to game keys.
+      if (e.code === 'Space' || e.code === 'Tab') e.preventDefault();
       this.keys.add(e.code);
-      if (e.code === 'Space') e.preventDefault();
     };
     this._onKeyUp = (e) => this.keys.delete(e.code);
+    this._onBlur = () => this.keys.clear();
     this._onLockChange = () => {
-      this.locked = document.pointerLockElement === el;
+      this.locked = document.pointerLockElement === this.dom;
       if (!this.locked) this.keys.clear();
     };
     this._onMouseMove = (e) => {
@@ -92,23 +96,30 @@ export class Player {
       const lim = Math.PI / 2 - 0.01;
       this.pitch = Math.max(-lim, Math.min(lim, this.pitch));
     };
-    el.addEventListener('keydown', this._onKeyDown);
-    el.addEventListener('keyup', this._onKeyUp);
+    window.addEventListener('keydown', this._onKeyDown);
+    window.addEventListener('keyup', this._onKeyUp);
+    window.addEventListener('blur', this._onBlur);
     document.addEventListener('pointerlockchange', this._onLockChange);
     document.addEventListener('mousemove', this._onMouseMove);
   }
 
   detach() {
-    const el = this.dom;
-    el.removeEventListener('keydown', this._onKeyDown);
-    el.removeEventListener('keyup', this._onKeyUp);
+    window.removeEventListener('keydown', this._onKeyDown);
+    window.removeEventListener('keyup', this._onKeyUp);
+    window.removeEventListener('blur', this._onBlur);
     document.removeEventListener('pointerlockchange', this._onLockChange);
     document.removeEventListener('mousemove', this._onMouseMove);
   }
 
+  // Chromium refuses a lock request within ~1s after the user pressed Esc
+  // ("exited the lock"), and returns a rejected promise instead of throwing.
+  // Treat a refusal as "still armed": the player clicks again.
   requestLock() {
     if (this.locked) return;
-    try { this.dom.requestPointerLock?.(); } catch { /* browser refused */ }
+    try {
+      const p = this.dom.requestPointerLock?.({ unadjustedMovement: false });
+      if (p && typeof p.catch === 'function') p.catch(() => { this.locked = false; });
+    } catch { this.locked = false; }
   }
 
   update(dt) {

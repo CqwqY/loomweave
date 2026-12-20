@@ -18,6 +18,8 @@ export function registerSystem(name, claim) {
 
 // Build every document entity the game does not claim. Returns the meshes it
 // created keyed by entity id; those are the objects LoomWeave may move.
+// Every mesh carries its own editable-field protocol (color / shadows /
+// solid) so the inspector can change level geometry live, not just move it.
 export function buildWorld(doc, { THREE: T, scene, register }) {
   const solids = [];
   const claimed = [];
@@ -36,9 +38,59 @@ export function buildWorld(doc, { THREE: T, scene, register }) {
     if (register) register(e.id, m); else scene.add(m);
     applyTransform(m, e.transform);
     scene.add(m);
-    if (mesh.fields.solid) solids.push({ mesh: m, e });
+    const solid = { mesh: m, e, box: null };
+    m.userData.fields = meshFields(T, m, mat, solid, solids, !!mesh.fields.solid);
+    if (mesh.fields.solid) { solid.box = worldAabb(T, m); solids.push(solid); }
   }
   return { solids, claimed };
+}
+
+// Editable fields for a level mesh. `solid` toggles collision on the fly:
+// when it turns on, the collider list gets this mesh's AABB; when off, the
+// entry is removed. The game loop reads `solids` by reference, so this is
+// enough for the player to walk through a wall the moment it is unchecked.
+function meshFields(T, mesh, mat, solid, solids, isSolid) {
+  let solidOn = isSolid;
+  return {
+    fieldSchema() {
+      return [
+        { key: 'color', label: '颜色', type: 'color' },
+        { key: 'castShadow', label: '投射阴影', type: 'bool' },
+        { key: 'receiveShadow', label: '接收阴影', type: 'bool' },
+        { key: 'solid', label: '碰撞体', type: 'bool' }
+      ];
+    },
+    get(key) {
+      if (key === 'color') return '#' + mat.color.getHexString();
+      if (key === 'castShadow') return mesh.castShadow;
+      if (key === 'receiveShadow') return mesh.receiveShadow;
+      if (key === 'solid') return solidOn;
+      return undefined;
+    },
+    set(key, value) {
+      if (key === 'color') { try { mat.color.set(String(value)); } catch { return false; } return true; }
+      if (key === 'castShadow') { mesh.castShadow = !!value; return true; }
+      if (key === 'receiveShadow') { mesh.receiveShadow = !!value; return true; }
+      if (key === 'solid') {
+        solidOn = !!value;
+        if (solidOn) {
+          solid.box = worldAabb(T, mesh);
+          if (!solids.includes(solid)) solids.push(solid);
+        } else {
+          const i = solids.indexOf(solid);
+          if (i >= 0) solids.splice(i, 1);
+        }
+        return true;
+      }
+      return false;
+    }
+  };
+}
+
+export function worldAabb(T, mesh) {
+  mesh.updateWorldMatrix(true, false);
+  const b = new T.Box3().setFromObject(mesh);
+  return { min: b.min.toArray(), max: b.max.toArray() };
 }
 
 export function applyTransform(obj, t) {
@@ -48,13 +100,4 @@ export function applyTransform(obj, t) {
   obj.position.set(px, py, pz);
   obj.rotation.set(rx, ry, rz);
   obj.scale.set(sx, sy, sz);
-}
-
-// Axis-aligned collision: the player and enemies are capsules/points tested
-// against every solid's world AABB. A rotated box is approximated by its AABB
-// (levels are mostly axis-aligned; a tilted ramp is walked by its AABB step).
-export function colliderFrom(mesh) {
-  mesh.updateWorldMatrix(true, false);
-  const b = new THREE.Box3().setFromObject(mesh);
-  return { min: b.min.toArray(), max: b.max.toArray() };
 }
