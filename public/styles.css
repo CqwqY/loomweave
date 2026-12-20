@@ -47,8 +47,6 @@ body {
 *::-webkit-scrollbar-thumb:hover { background: #444; }
 *::-webkit-scrollbar-track { background: transparent; }
 
-#app { display: grid; grid-template-rows: 40px 1fr 180px; }
-
 button {
   font: inherit;
   color: inherit;
@@ -313,8 +311,10 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .panel-header {
   display: flex; align-items: center; justify-content: space-between; flex: 0 0 28px;
   padding: 0 10px; font-weight: 500; font-size: 12px; color: var(--fg);
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--border); gap: 8px;
 }
+.panel-header > * { white-space: nowrap; flex-shrink: 0; }
+.panel-header > .tabs { flex-shrink: 1; min-width: 0; overflow: hidden; }
 .layer-toggle-inline { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: var(--muted); cursor: pointer; font-weight: 400; text-transform: none; letter-spacing: 0; }
 .layer-toggle-inline:hover { color: var(--fg); }
 .layer-toggle-inline input { accent-color: var(--accent); margin: 0; }
@@ -435,17 +435,19 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 /* ---- live project preview + project home ---- */
 .preview-host { position: absolute; inset: 0; display: flex; flex-direction: column; background: #050505; }
 .preview-host.hidden { display: none; }
-.preview-browser-host { position: absolute; inset: 0 0 28px 0; background: #050505; }
-/* Editor overlay above the running project: draws selection box + gizmo and
-   takes pointer events so the user can select/drag project objects. The
-   bottom is left open for the preview bar. */
+.preview-browser-host { position: absolute; inset: 0 0 28px 0; background: #050505; }/* Editor overlay above the running project: DRAWS the selection box + gizmo.
+   It never takes pointer events - a BrowserView is an OS layer above the
+   editor DOM, so input is relayed from the project page instead (see
+   preview-preload.cjs) and handled in onLiveInput(). Bottom left open for
+   the preview bar. */
 .edit-overlay {
-  position: absolute; left: 0; top: 0; right: 0; bottom: 28px;
-  pointer-events: auto; cursor: default; z-index: 2;
+  position: absolute; left: 0; top: 0; width: 100%; height: calc(100% - 28px);
+  pointer-events: none; z-index: 2;
 }
 .preview-bar {
-  display: flex; align-items: center; gap: 10px; padding: 4px 10px;
-  background: var(--bg2); border-top: 1px solid var(--border); font-size: 12px;
+  position: absolute; left: 0; right: 0; bottom: 0; height: 28px; box-sizing: border-box;
+  display: flex; align-items: center; gap: 10px; padding: 0 10px;
+  background: var(--bg2); border-top: 1px solid var(--border); font-size: 12px; z-index: 3;
 }
 .preview-bar button { font-size: 11px; padding: 1px 8px; border: 1px solid var(--border); color: var(--muted); }
 .preview-bar button:hover { color: var(--fg); border-color: var(--border2); }

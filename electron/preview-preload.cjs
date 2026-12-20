@@ -79,6 +79,58 @@ contextBridge.executeInMainWorld({
         return null;
       },
       redraw: () => { const h = window.__lw; if (h && typeof h.draw === 'function') { try { h.draw(); } catch { /* project's problem */ } } },
+      // Re-emit resize so the project re-fits its renderer/camera after the
+      // BrowserView's bounds changed (the page may have loaded at 1x1).
+      resize: () => { try { window.dispatchEvent(new Event('resize')); return true; } catch { return false; } },
+      // Self-test hook: synthesise a real pointer click at page coords so the
+      // relay path (capture listener -> ipc -> editor) is exercised end to end.
+      testPointer: (x, y, button) => {
+        try {
+          const target = document.elementFromPoint(x, y) || document.body;
+          const init = { bubbles: true, cancelable: true, clientX: x, clientY: y, button: button || 0, pointerId: 1, isPrimary: true };
+          target.dispatchEvent(new PointerEvent('pointerdown', init));
+          target.dispatchEvent(new PointerEvent('pointerup', init));
+          return target.tagName;
+        } catch (e) { return 'ERR ' + (e && e.message); }
+      },
+      // The editor's selection box / gizmo must be visible ABOVE the project,
+      // but a BrowserView always covers the editor's own DOM. So the editor
+      // projects the geometry itself (it owns the camera copy) and sends the
+      // result as plain polylines; we draw them on a transparent canvas that
+      // sits on top of the project page and never takes pointer events.
+      drawOverlay: (shape) => {
+        try {
+          let cv = document.getElementById('lw-overlay');
+          if (!cv) {
+            cv = document.createElement('canvas');
+            cv.id = 'lw-overlay';
+            cv.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
+            document.body.appendChild(cv);
+            addEventListener('resize', () => { cv.width = innerWidth; cv.height = innerHeight; });
+          }
+          const dpr = Math.min(devicePixelRatio || 1, 2);
+          if (cv.width !== Math.round(innerWidth * dpr) || cv.height !== Math.round(innerHeight * dpr)) { cv.width = Math.round(innerWidth * dpr); cv.height = Math.round(innerHeight * dpr); }
+          const ctx = cv.getContext('2d');
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctx.clearRect(0, 0, innerWidth, innerHeight);
+          for (const s of (shape && shape.lines) || []) {
+            if (!s.pts || s.pts.length < 2) continue;
+            ctx.strokeStyle = s.color || '#e8b04a';
+            ctx.lineWidth = s.width || 1.5;
+            ctx.beginPath();
+            ctx.moveTo(s.pts[0][0], s.pts[0][1]);
+            for (let i = 1; i < s.pts.length; i++) ctx.lineTo(s.pts[i][0], s.pts[i][1]);
+            ctx.stroke();
+          }
+          for (const h of (shape && shape.hits) || []) {
+            // Invisible 12px hit zones are resolved editor-side (pickGizmo);
+            // here we only draw the handle dots for visibility.
+            ctx.fillStyle = h.color || '#e8b04a';
+            ctx.beginPath(); ctx.arc(h.x, h.y, h.r || 3, 0, Math.PI * 2); ctx.fill();
+          }
+          return true;
+        } catch (e) { return 'ERR ' + (e && e.message); }
+      },
       camera: () => {
         const h = window.__lw;
         const cam = h && h.camera;
@@ -115,3 +167,23 @@ window.addEventListener('lw:mounted', (e) => post('mounted', e.detail));
 window.addEventListener('error', (e) => post('error', String(e.message || e)));
 window.addEventListener('unhandledrejection', (e) => post('error', String((e.reason && e.reason.stack) || e.reason)));
 window.addEventListener('DOMContentLoaded', () => post('ready', { href: location.href }));
+
+// Pointer relay: a BrowserView is its own OS-level layer and always sits above
+// the editor's DOM, so the editor cannot put an interactive overlay on top of
+// the running project. Instead the project page keeps receiving the raw events
+// and we forward a normalised copy to the editor, which draws the selection /
+// gizmo in its own (non-interactive) overlay and drives navigation through
+// 'preview:exec'. The editor ignores the events it does not consume, so the
+// project still gets its own input (OrbitControls, clicks, etc.) untouched.
+const RELAY = ['pointerdown', 'pointermove', 'pointerup', 'wheel', 'contextmenu'];
+for (const t of RELAY) {
+  window.addEventListener(t, (e) => {
+    if (t === 'contextmenu') { e.preventDefault(); }
+    const d = {
+      type: t, button: e.button, buttons: e.buttons, shift: e.shiftKey, alt: e.altKey, ctrl: e.ctrlKey,
+      x: e.clientX, y: e.clientY, w: innerWidth, h: innerHeight, pointerId: e.pointerId
+    };
+    if (t === 'wheel') { d.deltaY = e.deltaY; d.deltaX = e.deltaX; }
+    post('input', d);
+  }, { capture: true, passive: t !== 'wheel' && t !== 'contextmenu' });
+}

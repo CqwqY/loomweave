@@ -203,18 +203,69 @@ const GIZMO_AXES = [
   { axis: 'y', dir: new THREE.Vector3(0, 1, 0), color: '#55b05a' },
   { axis: 'z', dir: new THREE.Vector3(0, 0, 1), color: '#5577e0' }
 ];
-// Project a world point to overlay pixel coordinates; null if behind the camera.
+// Project a world point to the PROJECT PAGE's pixel coordinates (the BrowserView
+// rect), which is what the remote overlay canvas uses. Falls back to the local
+// overlay rect in host mode.
+function overlaySize() {
+  if (live.mounted && liveCamInfo?.size) return { w: liveCamInfo.size[0] || overlayCanvas.clientWidth, h: liveCamInfo.size[1] || overlayCanvas.clientHeight };
+  return { w: overlayCanvas.clientWidth, h: overlayCanvas.clientHeight };
+}
 function projectToOverlay(v) {
   if (!liveCam) return null;
   const p = v.clone().project(liveCam);
   if (p.z < -1 || p.z > 1) return null;
-  const w = overlayCanvas.clientWidth, h = overlayCanvas.clientHeight;
+  const { w, h } = overlaySize();
   return { x: (p.x + 1) / 2 * w, y: (1 - p.y) / 2 * h };
 }
+// Build the overlay as plain polylines in page coordinates. The editor owns
+// the camera copy, so it does the projection; the drawing happens inside the
+// project's BrowserView (drawOverlayRemote), because that OS layer sits above
+// the editor DOM and would otherwise hide anything drawn here.
+function buildOverlayShape() {
+  const { w, h } = overlaySize();
+  if (w === 0 || h === 0) return null;
+  const lines = [], hits = [];
+  // Selection box: 12 edges of the world-space AABB.
+  if (selBoxOverlay.visible) {
+    const b = selBoxOverlay.box;
+    const c = [];
+    for (let i = 0; i < 8; i++) c.push(projectToOverlay(new THREE.Vector3((i & 1) ? b.max.x : b.min.x, (i & 2) ? b.max.y : b.min.y, (i & 4) ? b.max.z : b.min.z)));
+    const E = [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
+    for (const [a, d] of E) if (c[a] && c[d]) lines.push({ pts: [[c[a].x, c[a].y], [c[d].x, c[d].y]], color: 'rgba(232,176,74,0.95)', width: 1.5 });
+  }
+  // Gizmo arrows.
+  if (liveGizmo.visible) {
+    const o = projectToOverlay(liveGizmo.position);
+    if (o) {
+      for (const a of GIZMO_AXES) {
+        const t = projectToOverlay(liveGizmo.position.clone().addScaledVector(a.dir, GIZMO_LEN));
+        if (!t) continue;
+        const ang = Math.atan2(t.y - o.y, t.x - o.x);
+        lines.push({ pts: [[o.x, o.y], [t.x, t.y]], color: a.color, width: 1.5 });
+        lines.push({ pts: [[t.x, t.y], [t.x - 9 * Math.cos(ang - 0.4), t.y - 9 * Math.sin(ang - 0.4)], [t.x - 9 * Math.cos(ang + 0.4), t.y - 9 * Math.sin(ang + 0.4)], [t.x, t.y]], color: a.color, width: 1 });
+        hits.push({ x: t.x, y: t.y, r: 2.5, color: a.color });
+      }
+      hits.push({ x: o.x, y: o.y, r: 5, color: '#e8b04a' });
+    }
+  }
+  return { lines, hits };
+}
+let overlayPushTimer = null;
 function drawOverlay() {
-  if (overlayCanvas.style.display === 'none' || !octx) return;
+  if (overlayCanvas.style.display === 'none') return;
+  if (live.mounted) {
+    // Remote path: coalesce pushes to one per frame.
+    if (overlayPushTimer) return;
+    overlayPushTimer = setTimeout(() => {
+      overlayPushTimer = null;
+      const shape = buildOverlayShape();
+      if (shape) liveExec('drawOverlay', shape);
+    }, 16);
+    return;
+  }
+  // Host mode (no project): draw locally on the editor canvas.
   const w = overlayCanvas.clientWidth, h = overlayCanvas.clientHeight;
-  if (w === 0 || h === 0) return;
+  if (w === 0 || h === 0 || !octx) return;
   const dpr = Math.min(devicePixelRatio, 2);
   if (overlayCanvas.width !== Math.round(w * dpr) || overlayCanvas.height !== Math.round(h * dpr)) {
     overlayCanvas.width = Math.round(w * dpr); overlayCanvas.height = Math.round(h * dpr);
@@ -222,7 +273,6 @@ function drawOverlay() {
   octx.setTransform(dpr, 0, 0, dpr, 0, 0);
   octx.clearRect(0, 0, w, h);
   octx.lineWidth = 1.5;
-  // Selection box: 12 edges of the world-space AABB.
   if (selBoxOverlay.visible) {
     const b = selBoxOverlay.box;
     const c = [];
@@ -233,13 +283,11 @@ function drawOverlay() {
     for (const [a, d] of E) { if (!c[a] || !c[d]) continue; octx.moveTo(c[a].x, c[a].y); octx.lineTo(c[d].x, c[d].y); }
     octx.stroke();
   }
-  // Gizmo arrows.
   if (liveGizmo.visible) {
     const o = projectToOverlay(liveGizmo.position);
     if (o) {
       for (const a of GIZMO_AXES) {
-        const tipW = liveGizmo.position.clone().addScaledVector(a.dir, GIZMO_LEN);
-        const t = projectToOverlay(tipW);
+        const t = projectToOverlay(liveGizmo.position.clone().addScaledVector(a.dir, GIZMO_LEN));
         if (!t) continue;
         octx.strokeStyle = a.color; octx.fillStyle = a.color;
         octx.beginPath(); octx.moveTo(o.x, o.y); octx.lineTo(t.x, t.y); octx.stroke();
@@ -249,8 +297,6 @@ function drawOverlay() {
         octx.lineTo(t.x - 9 * Math.cos(ang - 0.4), t.y - 9 * Math.sin(ang - 0.4));
         octx.lineTo(t.x - 9 * Math.cos(ang + 0.4), t.y - 9 * Math.sin(ang + 0.4));
         octx.closePath(); octx.fill();
-        octx.font = '11px sans-serif';
-        octx.fillText(a.axis.toUpperCase(), t.x + 6 * Math.cos(ang), t.y + 6 * Math.sin(ang) + 4);
       }
       octx.fillStyle = '#e8b04a';
       octx.beginPath(); octx.arc(o.x, o.y, 5, 0, Math.PI * 2); octx.fill();
@@ -260,7 +306,7 @@ function drawOverlay() {
 // Screen-space gizmo pick: centre handle first, then the axis lines.
 function pickGizmo(nx, ny) {
   if (!liveGizmo.visible || !liveCam) return null;
-  const w = overlayCanvas.clientWidth, h = overlayCanvas.clientHeight;
+  const { w, h } = overlaySize();
   const px = (nx + 1) / 2 * w, py = (1 - ny) / 2 * h;
   const o = projectToOverlay(liveGizmo.position);
   if (!o) return null;
@@ -1188,6 +1234,7 @@ function liveExec(method, ...args) {
 }
 async function onPreviewMessage(type, detail) {
   previewEvents.push(type);
+  if (type === 'input') { onLiveInput(detail); return; }
   if (type === 'ready') { log(`预览就绪 ${detail?.href || ''}`); return; }
   if (type === 'error') { live.error = String(detail || ''); setPreviewStatus('项目报错: ' + live.error.slice(0, 120), 'err'); log(`[项目错误] ${live.error}`, 'err'); return; }
   if (type === 'click') { handleLiveClick(detail); return; }
@@ -1251,6 +1298,20 @@ async function writeLiveTransform(entityId, key, arr) {
 // Pick inside the project by normalised viewport coordinates.
 async function pickLive(nx, ny) {
   return liveExec('pick', nx, ny);
+}
+
+// Select the entity that mirrors the project object under (nx, ny).
+async function pickLiveNDC(nx, ny) {
+  const oid = await pickLive(nx, ny);
+  const eid = oid ? 'ent_live_' + String(oid).replace(/[^a-z0-9_]+/gi, '_').toLowerCase() : null;
+  if (!eid) { select(null); return null; }
+  if (!doc.entities.has(eid)) {
+    // Object registered after the last mirror (e.g. spawned at runtime).
+    await syncLiveIntoDoc();
+    if (!doc.entities.has(eid)) { select(null); return null; }
+  }
+  select(eid);
+  return eid;
 }
 
 async function refreshLiveObjects() {
@@ -1382,69 +1443,51 @@ function endLiveDrag() {
   if (ent) { log(`移动项目对象 ${ent.live.object}`, 'ok'); select(ent.id); }
 }
 
-function overlayNDC(e) {
-  const r = overlayCanvas.getBoundingClientRect();
-  return [((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1];
-}
-
+// Pointer input for the live viewport arrives from the project's BrowserView
+// (see preview-preload.cjs): that view is a separate OS layer above the editor,
+// so the overlay below only DRAWS (selection box + gizmo) and never takes
+// pointer events. Coordinates are page client coords inside the view, which is
+// exactly the overlay's own rectangle, so NDC maths is the same as before.
 let overlayDragging = null;
-overlayCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
-overlayCanvas.addEventListener('pointerdown', async (e) => {
-  if (e.target !== overlayCanvas) return;
-  const [nx, ny] = overlayNDC(e);
-  // Blender navigation: middle drag = orbit, Shift+middle = pan, wheel = zoom.
-  // Left click = select / drag the gizmo.
-  if (e.button === 1) {
-    e.preventDefault();
-    overlayDragging = { kind: e.shiftKey ? 'pan' : 'orbit', x: e.clientX, y: e.clientY };
-    overlayCanvas.setPointerCapture(e.pointerId);
+async function onLiveInput(d) {
+  if (!live.mounted) return;
+  const nx = ((d.x / Math.max(1, d.w)) * 2) - 1;
+  const ny = -((d.y / Math.max(1, d.h)) * 2) + 1;
+  if (d.type === 'pointerdown') {
+    // Blender navigation: middle drag = orbit, Shift+middle = pan, wheel = zoom.
+    // Left click = select / drag the gizmo.
+    if (d.button === 1) { overlayDragging = { kind: d.shift ? 'pan' : 'orbit', x: d.x, y: d.y }; return; }
+    if (d.button !== 0) return;
+    await syncLiveCamera();
+    const axis = pickGizmo(nx, ny);
+    if (axis && state.selected) { overlayDragging = { kind: 'object' }; beginLiveDrag(state.selected, nx, ny, axis); return; }
+    await pickLiveNDC(nx, ny);
     return;
   }
-  if (e.button !== 0) return;
-  await syncLiveCamera();
-  const axis = pickGizmo(nx, ny);
-  if (axis && state.selected) {
-    overlayDragging = { kind: 'object', pointerId: e.pointerId };
-    overlayCanvas.setPointerCapture(e.pointerId);
-    beginLiveDrag(state.selected, nx, ny, axis);
-    return;
-  }
-  await pick(e);
-});
-overlayCanvas.addEventListener('pointermove', async (e) => {
-  if (!overlayDragging) {
-    // Hover cursor over gizmo handles.
-    if (liveGizmo.visible && liveCam) {
-      const [nx, ny] = overlayNDC(e);
-      overlayCanvas.style.cursor = pickGizmo(nx, ny) ? 'grab' : 'default';
+  if (d.type === 'pointermove') {
+    if (!overlayDragging) return;
+    if (overlayDragging.kind === 'object') { moveLiveDrag(nx, ny); return; }
+    const dx = d.x - overlayDragging.x, dy = d.y - overlayDragging.y;
+    overlayDragging.x = d.x; overlayDragging.y = d.y;
+    if (overlayDragging.kind === 'orbit') {
+      liveOrbit.theta -= dx * 0.006;
+      liveOrbit.phi = Math.max(0.05, Math.min(Math.PI - 0.05, liveOrbit.phi - dy * 0.006));
+      await applyLiveOrbit();
+    } else {
+      const right = new THREE.Vector3().setFromMatrixColumn(liveCam.matrixWorld, 0);
+      const up = new THREE.Vector3().setFromMatrixColumn(liveCam.matrixWorld, 1);
+      const s = liveOrbit.dist * 0.0015;
+      liveOrbit.target.addScaledVector(right, -dx * s).addScaledVector(up, dy * s);
+      await applyLiveOrbit();
     }
     return;
   }
-  const [nx, ny] = overlayNDC(e);
-  if (overlayDragging.kind === 'object') { moveLiveDrag(nx, ny); return; }
-  const dx = e.clientX - overlayDragging.x, dy = e.clientY - overlayDragging.y;
-  overlayDragging.x = e.clientX; overlayDragging.y = e.clientY;
-  if (overlayDragging.kind === 'orbit') {
-    liveOrbit.theta -= dx * 0.006;
-    liveOrbit.phi = Math.max(0.05, Math.min(Math.PI - 0.05, liveOrbit.phi - dy * 0.006));
-    await applyLiveOrbit();
-  } else {
-    const right = new THREE.Vector3().setFromMatrixColumn(liveCam.matrixWorld, 0);
-    const up = new THREE.Vector3().setFromMatrixColumn(liveCam.matrixWorld, 1);
-    const s = liveOrbit.dist * 0.0015;
-    liveOrbit.target.addScaledVector(right, -dx * s).addScaledVector(up, dy * s);
-    await applyLiveOrbit();
+  if (d.type === 'pointerup') { if (overlayDragging?.kind === 'object') endLiveDrag(); overlayDragging = null; return; }
+  if (d.type === 'wheel') {
+    liveOrbit.dist = Math.max(0.5, Math.min(200, liveOrbit.dist * (1 + d.deltaY * 0.001)));
+    applyLiveOrbit();
   }
-});
-overlayCanvas.addEventListener('pointerup', (e) => {
-  if (overlayDragging?.kind === 'object') endLiveDrag();
-  overlayDragging = null;
-});
-overlayCanvas.addEventListener('wheel', (e) => {
-  e.preventDefault();
-  liveOrbit.dist = Math.max(0.5, Math.min(200, liveOrbit.dist * (1 + e.deltaY * 0.001)));
-  applyLiveOrbit();
-}, { passive: false });
+}
 
 
 function initProjectHome() {
@@ -1510,7 +1553,10 @@ async function layoutPreview() {
   runningBtn.innerHTML = running ? '&#9632; 停止' : '&#9654; 运行';
   // getBoundingClientRect is in CSS px relative to the window's client area,
   // which is exactly what BrowserView.setBounds expects.
-  await lw().previewBounds(onScreen ? { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) } : null);
+  const visible = await lw().previewBounds(onScreen ? { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) } : null);
+  // The page may have loaded while the view was 1x1 (hidden): let the project
+  // re-fit its renderer and camera to the real size now.
+  if (visible?.ok && visible.value && live.mounted) { await liveExec('resize'); await syncLiveCamera(); }
 }
 window.addEventListener('resize', schedulePreviewLayout);
 new ResizeObserver(() => schedulePreviewLayout()).observe(document.getElementById('center-body'));
@@ -2012,6 +2058,16 @@ if (new URLSearchParams(location.search).has('selftest')) {
       r.checks.liveObjectsMirrored = doc.entities.has('ent_live_hero') && doc.entities.has('ent_live_floor') && doc.entities.has('ent_live_ring');
       r.checks.liveError = live.error || '';
       r.checks.liveOverlayReady = overlayVisible() && !!liveCam && overlayCanvas.style.display !== 'none' && octx !== null;
+      // The overlay must not take pointer events: a BrowserView sits above the
+      // editor DOM, so input is relayed from the project page (onLiveInput).
+      r.checks.liveOverlayNonInteractive = getComputedStyle(overlayCanvas).pointerEvents === 'none';
+      // Input relay: the BrowserView forwards pointer events to the editor
+      // (a real mouse cannot be simulated from inside the selftest, so poke the
+      // project page with a synthetic click through the bridge).
+      const inputBefore = previewEvents.filter((t) => t === 'input').length;
+      await liveExec('testPointer', 10, 10, 0);
+      await sleep(200);
+      r.checks.liveInputRelayed = previewEvents.filter((t) => t === 'input').length > inputBefore;
       const heroE = doc.entities.get('ent_live_hero');
       r.checks.liveTransformRead = !!heroE && heroE.transform.position[0] === 0 && heroE.transform.position[1] === 1;
       if (!heroE) throw new Error('live mirror incomplete: ' + (live.error || 'no error, entities=' + [...doc.entities.keys()].join(',')));
