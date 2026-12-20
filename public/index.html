@@ -178,7 +178,10 @@
         <section id="editor-panel" class="center-pane hidden">
           <div id="editor-tabs" class="editor-tabs"></div>
           <section id="editor-pane" class="code-pane">
-            <textarea id="code-editor" class="code-editor" spellcheck="false" placeholder="在左侧资源管理器中选择一个文件开始编辑&#10;&#10;Ctrl+S 保存 &#183; Ctrl+W 关闭标签 &#183; F5 运行项目"></textarea>
+            <div class="code-stack">
+              <pre id="code-hl" class="code-hl" aria-hidden="true"></pre>
+              <textarea id="code-editor" class="code-editor" spellcheck="false" placeholder="在左侧资源管理器中选择一个文件开始编辑&#10;&#10;Ctrl+S 保存 &#183; Ctrl+W 关闭标签 &#183; F5 运行项目"></textarea>
+            </div>
             <div id="editor-status" class="editor-status"><span id="ed-lang">-</span><span id="ed-cursor">行 1, 列 1</span><span id="ed-saved"></span></div>
           </section>
         </section>

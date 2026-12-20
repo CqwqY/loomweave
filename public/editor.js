@@ -811,7 +811,170 @@ function tabIcon(path) {
 }
 function baseName(path) { return path.slice(path.lastIndexOf('/') + 1); }
 
+// ---- syntax highlighter -----------------------------------------------------------------
+// Zero-dependency tokenizer. The coloured result is rendered into a <pre> that
+// sits under a transparent <textarea>; the textarea stays the single source of
+// truth for text, selection and scrolling. Unsupported languages fall back to
+// plain escaped text. Palette follows the neutral theme (no blue).
+const HL = (() => {
+  const KW_JS = new Set(('abstract any as async await break case catch class const continue debugger declare default delete do else enum export extends finally for from function get if implements import in infer instanceof interface keyof let namespace new of override private protected public readonly return satisfies set static super switch this throw try type typeof var void while with yield'
+    + ' true false null undefined NaN Infinity').split(' '));
+  const KW_TS = new Set([...KW_JS, ...('string number boolean object never symbol bigint').split(' ')]);
+  const KW_GLSL = new Set(('attribute const uniform varying layout precision highp mediump lowp in out inout break continue do for while switch case default if else return discard struct void float int bool vec2 vec3 vec4 ivec2 ivec3 ivec4 bvec2 bvec3 bvec4 mat2 mat3 mat4 sampler2D samplerCube gl_Position gl_FragCoord gl_VertexID gl_InstanceID true false').split(' '));
+  const BUILTIN_JS = new Set(('console Math JSON Object Array String Number Boolean Promise Map Set WeakMap WeakSet Date RegExp Error Symbol Reflect Proxy parseInt parseFloat isNaN setTimeout setInterval clearTimeout clearInterval requestAnimationFrame structuredClone URL TextEncoder TextDecoder process window document globalThis require module exports').split(' '));
+  const BUILTIN_GLSL = new Set(('texture texture2D textureCube mix clamp dot normalize length pow exp log sqrt abs sin cos tan atan floor ceil fract mod min max step smoothstep reflect refract cross transpose inverse radians degrees gl_FragColor gl_PointSize').split(' '));
+  const KW_SH = new Set('if then else fi for while do done case esac in function return export local echo cd ls mkdir rm cp mv cat grep sed awk chmod curl npm node git'.split(' '));
+
+  function span(cls, s) { return `<span class="tk-${cls}">${escapeHtml(s)}</span>`; }
+  function ident(w, kw, builtin) {
+    if (kw.has(w)) return span('kw', w);
+    if (builtin && builtin.has(w)) return span('fn', w);
+    return escapeHtml(w);
+  }
+  const ws = (m) => escapeHtml(m[0]);
+
+  // Regex tokenizer: at each position try rules in order; first match wins.
+  // Unmatched characters are emitted as escaped plain text one at a time.
+  function tokenize(src, rules) {
+    let out = '', i = 0;
+    const n = src.length;
+    while (i < n) {
+      let hit = null;
+      for (const r of rules) {
+        r.re.lastIndex = i;
+        const m = r.re.exec(src);
+        if (m && m.index === i && m[0].length) { hit = { m, r }; break; }
+      }
+      if (!hit) { out += escapeHtml(src[i]); i++; continue; }
+      out += hit.r.render ? hit.r.render(hit.m) : span(hit.r.cls, hit.m[0]);
+      i += hit.m[0].length;
+    }
+    return out;
+  }
+
+  // Template literal: colour the whole thing as a string, but re-tokenize
+  // ${...} innards as JS so nested expressions read correctly.
+  function template(raw) {
+    let out = span('str', raw.slice(0, 1));
+    const body = raw.slice(1, -1);
+    let i = 0;
+    while (i < body.length) {
+      const j = body.indexOf('${', i);
+      if (j < 0) { out += span('str', body.slice(i)); break; }
+      const k = body.indexOf('}', j);
+      const end = k < 0 ? body.length : k;
+      out += span('str', body.slice(i, j)) + span('op', '${') + highlight(body.slice(j + 2, end), 'js') + (k < 0 ? '' : span('op', '}'));
+      i = k < 0 ? body.length : k + 1;
+    }
+    return out + span('str', raw.slice(-1));
+  }
+
+  const JS_RULES = [
+    { re: /\/\*[\s\S]*?\*\//y, cls: 'cm' },
+    { re: /\/\/[^\n]*/y, cls: 'cm' },
+    { re: /`(?:\\[\s\S]|[^\\`])*`/y, render: (m) => template(m[0]) },
+    { re: /'(?:\\.|[^\\'\n])*'|"(?:\\.|[^\\"\n])*"/y, cls: 'str' },
+    { re: /\b(?:0[xX][\da-fA-F]+|\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?\d+)?)\b/y, cls: 'num' },
+    { re: /[A-Za-z_$][\w$]*/y, render: (m) => ident(m[0], KW_JS, BUILTIN_JS) },
+    { re: /\s+/y, render: ws },
+    { re: /=>|\.\.\.|[+\-*/%=!<>&|^~?:;,.\[\](){}]/y, cls: 'op' },
+  ];
+  const TS_RULES = JS_RULES.map((r) => (r.re.source === '[A-Za-z_$][\\w$]*'
+    ? { re: /[A-Za-z_$][\w$]*/y, render: (m) => ident(m[0], KW_TS, BUILTIN_JS) } : r));
+  const GLSL_RULES = [
+    { re: /\/\*[\s\S]*?\*\//y, cls: 'cm' },
+    { re: /\/\/[^\n]*/y, cls: 'cm' },
+    { re: /\b(?:0[xX][\da-fA-F]+|\d[\d_]*(?:\.[\d_]+)?(?:[eE][+-]?\d+)?)\b/y, cls: 'num' },
+    { re: /[A-Za-z_]\w*/y, render: (m) => ident(m[0], KW_GLSL, BUILTIN_GLSL) },
+    { re: /\s+/y, render: ws },
+    { re: /[+\-*/%=!<>&|^~?:;,.\[\](){}]/y, cls: 'op' },
+  ];
+  const CSS_RULES = [
+    { re: /\/\*[\s\S]*?\*\//y, cls: 'cm' },
+    { re: /"[^"\n]*"|'[^'\n]*'/y, cls: 'str' },
+    { re: /#[0-9a-fA-F]{3,8}\b/y, cls: 'num' },
+    { re: /@[-\w]+/y, cls: 'kw' },
+    { re: /\b\d[\d_]*(?:\.[\d_]+)?(?:px|em|rem|vw|vh|%|s|ms|deg|fr)?\b|\.\d+(?:px|em|rem|%|s|ms)?\b/y, cls: 'num' },
+    { re: /[A-Za-z_-]+(?=\s*:)/y, cls: 'attr' },
+    { re: /:{1,3}[-\w]+(\([^)\n]*\))?|\[[^\]\n]*\]/y, cls: 'tag' },
+    { re: /[.#][-\w]+/y, cls: 'tag' },
+    { re: /\b[a-zA-Z-]+(?=\()/y, cls: 'fn' },
+    { re: /\s+/y, render: ws },
+    { re: /./y, cls: 'op' },
+  ];
+  const HTML_RULES = [
+    { re: /<!--[\s\S]*?-->/y, cls: 'cm' },
+    { re: /<\/?[A-Za-z][\w:-]*/y, cls: 'tag' },
+    { re: /"[^"]*"|'[^']*'/y, cls: 'str' },
+    { re: /[A-Za-z_:][\w:.-]*(?=\s*=)/y, cls: 'attr' },
+    { re: /\/?>/y, cls: 'tag' },
+    { re: /\s+/y, render: ws },
+    { re: /./y, cls: 'op' },
+  ];
+  const SH_RULES = [
+    { re: /#[^\n]*/y, cls: 'cm' },
+    { re: /"(?:\\.|[^\\"\n])*"|'[^'\n]*'/y, cls: `str` },
+    { re: /\$\{[^}\n]*\}|\$[A-Za-z_]\w*|\$\(/y, cls: 'fn' },
+    { re: /[A-Za-z_]\w*/y, render: (m) => ident(m[0], KW_SH, null) },
+    { re: /\b\d+\b/y, cls: 'num' },
+    { re: /\s+/y, render: ws },
+    { re: /./y, cls: 'op' },
+  ];
+  const MD_RULES = [
+    { re: /^#{1,6}\s[^\n]*/my, cls: 'hd' },
+    { re: /```[\s\S]*?```|`[^`\n]+`/y, cls: 'str' },
+    { re: /\*\*[^*\n]+\*\*|__[^_\n]+__|`[^`]+`/y, cls: 'fn' },
+    { re: /\[[^\]\n]+\]\([^)\n]+\)/y, cls: 'link' },
+    { re: /^\s*(?:[-*+]|\d+\.)\s/my, cls: 'kw' },
+    { re: /[^\n`*\[\s]+|\s+/y, render: ws },
+  ];
+  const YAML_RULES = [
+    { re: /#[^\n]*/y, cls: 'cm' },
+    { re: /"[^"\n]*"|'[^'\n]*'/y, cls: 'str' },
+    { re: /[^\s#"'-][^:\n]*(?=\s*:(?:\s|$))/y, cls: 'key' },
+    { re: /\btrue\b|\bfalse\b|\bnull\b|\b~\b/y, cls: 'kw' },
+    { re: /\b-?\d+(?:\.\d+)?\b/y, cls: 'num' },
+    { re: /\s+/y, render: ws },
+    { re: /./y, cls: 'op' },
+  ];
+  const JSON_RULES = [
+    { re: /"(?:\\.|[^\\"\n])*"(?=\s*:)/y, cls: 'key' },
+    { re: /"(?:\\.|[^\\"\n])*"/y, cls: 'str' },
+    { re: /\b-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b/y, cls: 'num' },
+    { re: /\btrue\b|\bfalse\b|\bnull\b/y, cls: 'kw' },
+    { re: /\s+/y, render: ws },
+    { re: /./y, cls: 'op' },
+  ];
+
+  const LANG_RULES = { js: JS_RULES, ts: TS_RULES, glsl: GLSL_RULES, css: CSS_RULES, html: HTML_RULES, sh: SH_RULES, md: MD_RULES, yaml: YAML_RULES, json: JSON_RULES };
+  const EXT_LANG = { js: 'js', mjs: 'js', cjs: 'js', jsx: 'js', ts: 'ts', tsx: 'ts', glsl: 'glsl', vert: 'glsl', frag: 'glsl', css: 'css', html: 'html', htm: 'html', md: 'md', yml: 'yaml', yaml: 'yaml', json: 'json', sh: 'sh' };
+
+  function highlight(src, lang) {
+    if (!src) return '';
+    const rules = LANG_RULES[lang];
+    return rules ? tokenize(src, rules) : escapeHtml(src);
+  }
+  function langOfExt(path) {
+    const ext = (path.lastIndexOf('.') >= 0 ? path.slice(path.lastIndexOf('.') + 1) : '').toLowerCase();
+    return EXT_LANG[ext] || null;
+  }
+  return { highlight, langOfExt };
+})();
+
 const codeEl = () => document.getElementById('code-editor');
+const hlEl = () => document.getElementById('code-hl');
+// Paint the highlighted layer for the active tab. The <pre> is sized to the
+// textarea's scrollable area (plus a trailing blank line) so the two layers
+// scroll in lockstep without the pre clipping the last line.
+function renderHighlight() {
+  const pre = hlEl(), ta = codeEl();
+  if (!pre || !ta) return;
+  const t = activeTab ? tabs.get(activeTab) : null;
+  const lang = t ? HL.langOfExt(activeTab) : null;
+  pre.innerHTML = lang ? HL.highlight(ta.value, lang) + '\n' : escapeHtml(ta.value) + '\n';
+  pre.scrollTop = ta.scrollTop;
+  pre.scrollLeft = ta.scrollLeft;
+}
 
 async function openFile(path, { activate = true } = {}) {
   if (!tabs.has(path)) {
@@ -924,6 +1087,7 @@ function renderEditor() {
   document.getElementById('ed-lang').textContent = t ? t.lang : '-';
   if (!t) { setSaved('', ''); document.getElementById('ed-cursor').textContent = '行 1, 列 1'; }
   updateCursor();
+  renderHighlight();
 }
 
 function setSaved(text, cls) {
@@ -947,9 +1111,15 @@ function wireEditor() {
     if (!t.dirty) { t.dirty = true; renderTabs(); }
     setSaved('未保存', 'dirty');
     updateCursor();
+    renderHighlight();
   });
   ta.addEventListener('keyup', updateCursor);
   ta.addEventListener('click', updateCursor);
+  // Keep the colour layer aligned with the textarea's viewport.
+  ta.addEventListener('scroll', () => {
+    const pre = hlEl();
+    if (pre) { pre.scrollTop = ta.scrollTop; pre.scrollLeft = ta.scrollLeft; }
+  });
   ta.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveActiveTab(); }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'w') { e.preventDefault(); if (activeTab) closeTab(activeTab); }
@@ -2924,6 +3094,18 @@ if (new URLSearchParams(location.search).has('selftest')) {
       const ta = codeEl();
       r.checks.fileOpensAsTab = activeTab === '.selftest/probe.js' && tabs.size === 1 && ta.value.includes('probe = 1') && state.view === 'code' && document.querySelector('#editor-tabs .editor-tab.active') !== null;
       r.checks.codeViewSwitches = document.getElementById('editor-panel').classList.contains('hidden') === false && document.getElementById('viewport-panel').classList.contains('hidden');
+      // Syntax highlighting: the <pre> under the textarea must carry coloured
+      // tokens for a JS file, must round-trip the exact text, and must follow
+      // the textarea's scroll position.
+      const pre = document.getElementById('code-hl');
+      r.checks.highlightLayerPresent = !!pre && getComputedStyle(pre).pointerEvents === 'none' && getComputedStyle(ta).color.replace(/\s/g, '') === 'rgba(0,0,0,0)';
+      r.checks.highlightTokensForJs = !!pre && pre.innerHTML.includes('tk-kw') && pre.innerHTML.includes('tk-num') && !pre.innerHTML.includes('tk-key');
+      r.checks.highlightTextRoundTrips = !!pre && pre.textContent.slice(0, -1) === ta.value;
+      // Only meaningful when the file is taller than the pane; a one-line probe
+      // cannot scroll, in which case both layers must agree on 0.
+      ta.scrollTop = 40; ta.dispatchEvent(new Event('scroll'));
+      r.checks.highlightFollowsScroll = !!pre && pre.scrollTop === ta.scrollTop;
+      ta.scrollTop = 0; ta.dispatchEvent(new Event('scroll'));
       ta.value = 'export const probe = 2;\n';
       ta.dispatchEvent(new Event('input'));
       r.checks.tabDirtyMarked = tabs.get('.selftest/probe.js').dirty === true && document.querySelector('#editor-tabs .dirty-dot') !== null;

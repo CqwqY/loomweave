@@ -6,7 +6,13 @@
 
 ## 待修复
 
-- [ ] **代码视图无语法高亮，仅为 contenteditable** - 代码面板是 contenteditable div，无高亮、无行号。影响：AI 生成的代码难以快速审阅。状态：记录（2026-12-20）
+（无）
+
+## 已修复
+
+（修复后从上方移到此处，附 commit）
+
+- [x] **代码视图无语法高亮** - 原代码面板是纯 textarea。实现：透明 textarea 叠在 `<pre>` 着色层上（同字体/行高/padding，textarea 只画 caret 与选区，scroll 事件同步两层）；零依赖正则分词器，支持 JS/TS、JSON、CSS、HTML、GLSL、Markdown、YAML、Shell，其它退化为纯文本；配色沿用中性主题（关键字紫 / 字符串绿 / 注释灰斜体 / 数字琥珀 / 标签与键亮白），不引入蓝。验证：分词器 10 种语言往返无损 + XSS 转义单测；selftest highlightLayerPresent / highlightTokensForJs / highlightTextRoundTrips / highlightFollowsScroll。附带修复：selftest 改用独立 --user-data-dir 与 Hub 端口，不再与正在运行的 LoomWeave 抢 profile。
 
 ## 已修复
 

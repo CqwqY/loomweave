@@ -199,11 +199,35 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .editor-tab .dirty-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); display: inline-block; }
 .editor-tabs .empty-hint { display: flex; align-items: center; padding: 0 12px; color: var(--dim); font-size: 12px; }
 #editor-pane { display: flex; flex-direction: column; flex: 1; min-height: 0; background: var(--bg); }
-.code-editor {
-  flex: 1; width: 100%; resize: none; border: 0; outline: none; padding: 10px 14px;
-  background: var(--bg); color: var(--fg); font: 13px/1.55 Consolas, "Courier New", monospace;
-  tab-size: 2; white-space: pre; overflow: auto; user-select: text; caret-color: var(--accent);
+/* Code editor = coloured layer underneath + transparent textarea on top for
+   input. Both layers share font, padding and line-height so glyphs overlap
+   exactly; the textarea only paints the caret and selection. */
+.code-stack { position: relative; flex: 1; min-height: 0; }
+.code-hl, .code-editor {
+  position: absolute; inset: 0; margin: 0; border: 0; outline: none; padding: 10px 14px;
+  font: 13px/1.55 Consolas, "Courier New", monospace; tab-size: 2; white-space: pre;
+  overflow: auto; background: transparent;
 }
+.code-hl { color: var(--fg); pointer-events: none; overflow: hidden; }
+.code-editor {
+  resize: none; color: transparent; caret-color: var(--accent); user-select: text;
+  -webkit-text-fill-color: transparent;
+}
+.code-editor::selection { background: rgba(200, 200, 200, 0.22); }
+.code-editor::placeholder { color: var(--dim); -webkit-text-fill-color: var(--dim); }
+/* Token palette: neutral theme, no blue. Keywords=pending violet, strings=ok
+   green, comments=muted, numbers=warn amber, tags/keys=accent2. */
+.code-hl .tk-kw { color: var(--pending); }
+.code-hl .tk-str { color: var(--ok); }
+.code-hl .tk-cm { color: var(--muted); font-style: italic; }
+.code-hl .tk-num { color: var(--warn); }
+.code-hl .tk-tag { color: var(--accent2); }
+.code-hl .tk-attr { color: var(--warn); }
+.code-hl .tk-key { color: var(--accent2); }
+.code-hl .tk-fn { color: var(--accent); }
+.code-hl .tk-op { color: var(--muted); }
+.code-hl .tk-hd { color: var(--accent2); font-weight: 600; }
+.code-hl .tk-link { color: var(--warn); text-decoration: underline; }
 .editor-status {
   display: flex; gap: 16px; padding: 2px 10px; font-size: 11px; color: var(--muted);
   background: var(--bg2); border-top: 1px solid var(--border); font-variant-numeric: tabular-nums; height: 22px; align-items: center;
