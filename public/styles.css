@@ -72,7 +72,9 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .tb-left, .tb-right { display: flex; align-items: center; gap: 8px; }
 .tb-right { gap: 6px; }
 .logo { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13px; letter-spacing: 0.2px; color: var(--fg); margin-right: 4px; }
-.logo-mark { width: 12px; height: 12px; display: inline-block; background: var(--accent); clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%); }
+.logo-mark { width: 18px; height: 12px; display: inline-block; }
+.logo-mark path { fill: none; stroke: var(--fg); stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+.logo-mark path.under { opacity: 0.5; }
 .muted { color: var(--muted); }
 
 /* The workspace picker: a real directory, not a virtual mode. */

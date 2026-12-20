@@ -288,6 +288,8 @@ function createWindow() {
     width: 1440,
     height: 900,
     title: 'LoomWeave',
+    // Explicit icon: dev mode (`electron .`) has no exe resource to inherit.
+    icon: path.join(__dirname, '..', 'build', 'icon.ico'),
     backgroundColor: '#0f1115',
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
