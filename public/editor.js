@@ -2173,7 +2173,20 @@ async function syncLiveIntoDoc() {
         if (!comp) { try { comp = doc.addComponent(eid, 'LiveFields', {}); } catch { comp = null; } }
         if (comp) {
           e.liveSchema = Object.fromEntries(schema.map((f) => [f.key, { label: f.label, type: f.type, options: f.options, fid: f.fid }]));
-          for (const f of schema) doc.setField(eid, comp.id, f.key, f.value, { source: 'live' });
+          for (const f of schema) {
+            // The document is the record of what the user edited. If it already
+            // holds a value for this key (saved scene or earlier edit), push it
+            // into the project first so a remount with code defaults does not
+            // undo the change; only keys the document lacks are read from the
+            // project. The project normalises and echoes the final value.
+            const saved = comp.fields[f.key];
+            let value = f.value;
+            if (saved !== undefined && saved !== null) {
+              const back = await liveExec('writeField', oid, f.key, saved);
+              if (back !== null) value = back;
+            }
+            doc.setField(eid, comp.id, f.key, value, { source: 'live' });
+          }
           withFields++;
         }
       }
@@ -3190,6 +3203,21 @@ if (new URLSearchParams(location.search).has('selftest')) {
         const speedAfter = descAfter?.find((f) => f.key === 'speed')?.value;
         r.checks.fpsFieldWriteThrough = speedBefore === 6 && written === 7.5 && speedAfter === 7.5;
         await liveExec('writeField', playerE.live.object, 'speed', speedBefore);
+        // User edits win over project defaults: a value saved in the document
+        // is pushed back into the project on every mirror. Simulate a remount
+        // (project back at code default) and re-mirror; the edit must stick.
+        const playerComp = [...playerE.components.values()].find((c) => c.type === 'LiveFields');
+        applyingRemote = true;
+        doc.setField(playerE.id, playerComp.id, 'speed', 7.5, { source: 'live' });
+        applyingRemote = false;
+        await liveExec('writeField', playerE.live.object, 'speed', 6);
+        await syncLiveIntoDoc();
+        const speedRemount = (await liveExec('describe', playerE.live.object))?.find((f) => f.key === 'speed')?.value;
+        r.checks.fpsDocValueWinsOverProjectDefault = speedRemount === 7.5 && playerComp.fields.speed === 7.5;
+        await liveExec('writeField', playerE.live.object, 'speed', speedBefore);
+        applyingRemote = true;
+        doc.setField(playerE.id, playerComp.id, 'speed', speedBefore, { source: 'live' });
+        applyingRemote = false;
         const enemyId = [...doc.entities.keys()].find((k) => k.startsWith('ent_live_ent_enemy_'));
         const e0 = await liveExec('read', doc.entities.get(enemyId).live.object);
         await sleep(600);
