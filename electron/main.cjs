@@ -16,9 +16,11 @@ let hub = null;
 // contains the app when running from source; a packaged build starts empty
 // and asks the user to open one.
 const ws = new Workspace({
-  // Self-test: scratch recent list so throwaway folders never show up in the
-  // user's home page / "最近" menu.
-  recentFile: process.argv.includes('--selftest') ? path.join(os.tmpdir(), 'loomweave-selftest-recent.json') : undefined,
+  // Isolated runs (self-test and automated probes) use a scratch recent list
+  // so throwaway workspaces never show up in the user's "最近" menu. Probes
+  // use --isolated-recent (without --selftest, which would run the test suite).
+  recentFile: (process.argv.includes('--selftest') || process.argv.includes('--isolated-recent'))
+    ? path.join(os.tmpdir(), 'loomweave-selftest-recent.json') : undefined,
   onChange: (dir, evt) => {
     for (const w of BrowserWindow.getAllWindows()) {
       if (evt) w.webContents.send('fs:changed', evt);
