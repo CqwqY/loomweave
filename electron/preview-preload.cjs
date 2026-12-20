@@ -82,6 +82,21 @@ contextBridge.executeInMainWorld({
       // Re-emit resize so the project re-fits its renderer/camera after the
       // BrowserView's bounds changed (the page may have loaded at 1x1).
       resize: () => { try { window.dispatchEvent(new Event('resize')); return true; } catch { return false; } },
+      // Render-scale override. The project's own renderer keeps its size (CSS
+      // pixels), but draws at `scale` pixels per CSS pixel. This is the cheap
+      // lever on a weak GPU: 0.5 => a quarter of the fragment work. Returns the
+      // effective ratio, or null when the project exposes no renderer.
+      setResolution: (scale) => {
+        const r = window.__lw?.renderer;
+        if (!r || typeof r.setPixelRatio !== 'function') return null;
+        try {
+          const base = window.__lwLoomBaseRatio || (window.__lwLoomBaseRatio = r.getPixelRatio ? r.getPixelRatio() : 1);
+          const ratio = scale > 0 ? Math.min(base, scale) : base;
+          r.setPixelRatio(ratio);
+          if (typeof r.getSize === 'function') { const s = { x: 0, y: 0 }; r.getSize(s); r.setSize(s.x, s.y, false); }
+          return r.getPixelRatio ? r.getPixelRatio() : ratio;
+        } catch { return null; }
+      },
       // Self-test hook: synthesise a real pointer click at page coords so the
       // relay path (capture listener -> ipc -> editor) is exercised end to end.
       testPointer: (x, y, button) => {

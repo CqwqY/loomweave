@@ -110,10 +110,15 @@ class Hub {
     this._heartbeat.unref?.();
   }
 
+  // Heartbeat sweep. We only send protocol pings; we never drop a client for a
+  // missing pong because not every WebSocket implementation answers them
+  // (Node's built-in global WebSocket, used by mcp/server.mjs, does not, so
+  // the MCP server was being kicked every 5 s and reconnected forever).
+  // A closed editor is detected by its TCP socket ending ('close'/'end'
+  // handlers below), which is reliable on a local loopback connection.
   _sweep() {
     for (const c of [...this.clients]) {
-      if (!c.ponged) { this._drop(c); continue; }
-      c.ponged = false;
+      if (!c.alive || c.socket.destroyed || c.socket.writableEnded) { this._drop(c); continue; }
       this._raw(c, 0x9, Buffer.alloc(0)); // ping
     }
   }

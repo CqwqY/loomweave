@@ -40,8 +40,9 @@ function wsClient(url) {
           if (buf.length < off + len) break;
           const payload = buf.subarray(off, off + len);
           buf = buf.subarray(off + len);
-          // Server frames are unmasked. Answer pings so the hub's heartbeat
-          // does not reap this client mid-test.
+          // Server frames are unmasked. Pings are protocol-level keepalives;
+          // the hub no longer drops clients that skip the pong (Node's
+          // built-in WebSocket never answers), so ignoring them is fine.
           if (opcode === 0x9) {
             const h = Buffer.alloc(2); h[0] = 0x8a; h[1] = 0x80;
             const mask = crypto.randomBytes(4);

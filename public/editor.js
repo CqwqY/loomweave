@@ -21,7 +21,22 @@ const state = {
 
 const canvas = document.getElementById('viewport');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+// Render scale for the editor's own viewport. Capped at 1.5 (not 2): on a
+// software-rendered or old GPU the fragment cost of a 2x backbuffer is the
+// single largest frame expense, and the editor scene is just boxes + grid.
+// The user can lower it further from the view toolbar (50% / 75% / 100%).
+const RENDER_SCALE_LEVELS = [0.5, 0.75, 1];
+let renderScale = Number(localStorage.getItem('lw.renderScale')) || 0.75;
+if (!RENDER_SCALE_LEVELS.includes(renderScale)) renderScale = 0.75;
+function applyRenderScale() {
+  const dpr = Math.min(devicePixelRatio || 1, 1.5);
+  renderer.setPixelRatio(dpr * renderScale);
+  resize();
+  localStorage.setItem('lw.renderScale', String(renderScale));
+  const el = document.getElementById('res-select');
+  if (el) el.value = String(renderScale);
+}
+renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 1.5) * renderScale);
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x050505);
 const grid = new THREE.GridHelper(40, 40, 0x2a2a2a, 0x1a1a1a);
@@ -251,19 +266,27 @@ function buildOverlayShape() {
   return { lines, hits };
 }
 let overlayPushTimer = null;
+let overlayLastShape = '';     // JSON fingerprint of the last pushed shape
 function drawOverlay() {
   if (overlayCanvas.style.display === 'none') return;
   if (live.mounted) {
-    // Remote path: coalesce pushes to one per frame.
+    // Remote path: at most one shape build per frame, and an IPC push only
+    // when the projected shape actually changed (selection moved, camera
+    // orbited, gizmo dragged). A still scene costs a few projections and
+    // no IPC, so the project's own WebGL keeps the CPU/GPU to itself.
     if (overlayPushTimer) return;
     overlayPushTimer = setTimeout(() => {
       overlayPushTimer = null;
-      const shape = buildOverlayShape();
-      if (shape) liveExec('drawOverlay', shape);
+      const shape = buildOverlayShape() || { lines: [], hits: [] };
+      const fp = JSON.stringify(shape);
+      if (fp === overlayLastShape) return;
+      overlayLastShape = fp;
+      liveExec('drawOverlay', shape);
     }, 16);
     return;
   }
   // Host mode (no project): draw locally on the editor canvas.
+  overlayLastShape = '';
   const w = overlayCanvas.clientWidth, h = overlayCanvas.clientHeight;
   if (w === 0 || h === 0 || !octx) return;
   const dpr = Math.min(devicePixelRatio, 2);
@@ -395,10 +418,15 @@ function select(id) {
 function renderTree() {
   const tree = document.getElementById('tree');
   tree.innerHTML = '';
+  // While a project is running, the hierarchy shows exactly the project's
+  // live objects (mirror entities), never the stale local document.
+  const liveOnly = live.mounted;
   const mk = (e, depth) => {
+    if (liveOnly && !e.live) return;
     const div = document.createElement('div');
     div.className = 'tree-item' + (e.id === state.selected ? ' selected' : '') + (e.pending ? ' pending-node' : '') + (depth > 0 ? ' child' : '');
-    div.textContent = e.name;
+    div.textContent = e.live ? (e.live.object || e.name) : e.name;
+    if (e.live) div.title = `项目对象 ${e.live.object} (实时)`;
     if (e.pending) {
       const lock = document.createElement('span');
       lock.className = 'lock';
@@ -410,11 +438,20 @@ function renderTree() {
     for (const cid of e.children) if (doc.entities.has(cid)) mk(doc.entities.get(cid), depth + 1);
   };
   for (const [key, label] of [['world', '世界层'], ['ui', 'UI 层']]) {
+    const before = tree.childNodes.length;
     const g = document.createElement('div');
     g.className = 'tree-group';
     g.textContent = label;
     tree.appendChild(g);
     for (const id of doc.root[key]) if (doc.entities.has(id)) mk(doc.entities.get(id), 0);
+    // Drop group headers that ended up empty (filtered out by liveOnly).
+    if (tree.childNodes.length === before + 1) tree.removeChild(g);
+  }
+  if (liveOnly && !tree.childNodes.length) {
+    const empty = document.createElement('div');
+    empty.className = 'tree-empty';
+    empty.textContent = '项目未登记 objects（在 mountLoomWeave 里传 objects:{id:obj}）';
+    tree.appendChild(empty);
   }
 }
 
@@ -1128,12 +1165,19 @@ async function applyWorkspace(dir) {
   nameEl.textContent = dir;
   nameEl.title = dir;
   nameEl.classList.remove('muted');
-  // The scene document lives in the working directory too. Load it if present.
+  // The scene document lives in the working directory too. Always start from
+  // that directory's document (or an empty one) so the previous workspace's
+  // entities never leak into the new one.
   const res = await lw().loadDoc('scene.loomweave.json');
-  if (res?.ok && res.value) {
-    try { doc.load(res.value); rebuildViews(); renderTree(); refreshPending(); log('已加载 scene.loomweave.json', 'ok'); }
-    catch (err) { log(`场景文件解析失败: ${err.message}`, 'err'); }
-  }
+  let loaded = null;
+  if (res?.ok && res.value) { try { loaded = res.value; } catch { loaded = null; } }
+  await stopPreview({ silent: true });
+  select(null);
+  try {
+    doc.load(loaded || { entities: [], root: { world: [], ui: [] } });
+    rebuildViews(); renderTree(); refreshPending();
+    log(loaded ? '已加载 scene.loomweave.json' : '新工作目录: 空场景文档', 'ok');
+  } catch (err) { log(`场景文件解析失败: ${err.message}`, 'err'); }
   await renderFiles();
   await refreshProject();
   snapshotAndBroadcast('workspace');
@@ -1254,6 +1298,10 @@ async function onPreviewMessage(type, detail) {
     log(`项目已挂载 LoomWeave: ${JSON.stringify(detail)}`, 'ok');
     try {
       renderProjectHome();
+      // Apply the user's render scale to the project's renderer. Independent
+      // of the camera sync, so run it concurrently and do not delay the
+      // object mirror below by an extra IPC round-trip.
+      liveExec('setResolution', renderScale * Math.min(devicePixelRatio || 1, 1.5)).then((ratio) => { if (ratio != null) log(`项目渲染像素比 ${Number(ratio).toFixed(2)}`, ''); });
       await syncLiveCamera();
       seedOrbitFromCamera();
       await syncLiveIntoDoc();
@@ -1523,6 +1571,15 @@ function initProjectHome() {
     lw().openExternal(url);
   };
   document.getElementById('ai-copilot-entry').onclick = () => toast('AI 副驾: 通过 MCP 连接 (见 mcp/README) - Ctrl+K 待实现');
+  document.getElementById('res-select').onchange = (e) => {
+    renderScale = Number(e.target.value) || 0.75;
+    applyRenderScale();
+    // Push the same scale to the project's renderer so the running preview
+    // benefits too (the editor's own viewport and the project share one knob).
+    if (live.mounted) liveExec('resize').then(() => liveExec('setResolution', renderScale * Math.min(devicePixelRatio || 1, 1.5)));
+    log(`视口分辨率 ${Math.round(renderScale * 100)}%`, '');
+  };
+  document.getElementById('res-select').value = String(renderScale);
   document.getElementById('cam-preset').onchange = (e) => {
     const v = e.target.value;
     if (live.mounted) {
@@ -1538,11 +1595,20 @@ function initProjectHome() {
   };
 }
 
-async function stopPreview() {
+async function stopPreview({ silent = false } = {}) {
   await lw().previewClose();
   live.activeScene = null; live.mounted = false; live.devUrl = null; live.handle = null; liveCam = null;
+  // Remove the mirror entities: they are views of the project's objects and
+  // have no meaning once the project is closed.
+  applyingRemote = true;
+  doc.beginAction('unmirror');
+  for (const [id, e] of [...doc.entities]) if (e.live) doc.removeEntity(id);
+  doc.endAction();
+  applyingRemote = false;
   select(null);
-  renderProjectHome(); log('已停止预览', '');
+  rebuildViews(); renderTree();
+  renderProjectHome();
+  if (!silent) log('已停止预览', '');
   document.getElementById('btn-preview-browser').classList.remove('running');
   document.getElementById('btn-preview-browser').innerHTML = '&#9654; 运行';
 }
@@ -1566,7 +1632,13 @@ async function layoutPreview() {
   const visible = await lw().previewBounds(onScreen ? { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) } : null);
   // The page may have loaded while the view was 1x1 (hidden): let the project
   // re-fit its renderer and camera to the real size now.
-  if (visible?.ok && visible.value && live.mounted) { await liveExec('resize'); await syncLiveCamera(); }
+  if (visible?.ok && visible.value && live.mounted) {
+    await liveExec('resize');
+    // The project's own resize handler may have reset its pixel ratio to the
+    // device value; re-apply the user's scale afterwards.
+    await liveExec('setResolution', renderScale * Math.min(devicePixelRatio || 1, 1.5));
+    await syncLiveCamera();
+  }
 }
 window.addEventListener('resize', schedulePreviewLayout);
 new ResizeObserver(() => schedulePreviewLayout()).observe(document.getElementById('center-body'));
@@ -1897,11 +1969,22 @@ resize();
 updateZoomLabel();
 
 let frames = 0, lastFps = performance.now();
+let loopTimer = null;
+// Render loop. While the project preview is on screen the editor's own WebGL
+// has nothing to draw (the BrowserView covers it), so the loop idles at a low
+// tick instead of spinning requestAnimationFrame at 60 fps doing DOM queries.
+// The overlay push is driven from the same tick so a still scene costs
+// nothing beyond a few projections.
 function loop() {
-  requestAnimationFrame(loop);
+  loopTimer = null;
   const projectOnScreen = !document.getElementById('preview-host').classList.contains('hidden');
-  if (state.view === 'viewport' && !projectOnScreen) renderer.render(scene, camera);
-  if (projectOnScreen) drawOverlay();
+  if (state.view === 'viewport' && !projectOnScreen) {
+    renderer.render(scene, camera);
+    loopTimer = requestAnimationFrame(loop);
+  } else {
+    if (projectOnScreen) drawOverlay();
+    loopTimer = setTimeout(loop, 33);
+  }
   frames++;
   const now = performance.now();
   if (now - lastFps > 1000) {
@@ -2062,7 +2145,9 @@ if (new URLSearchParams(location.search).has('selftest')) {
       const t0 = performance.now();
       while (!live.mounted && performance.now() - t0 < 15000) await sleep(100);
       const t1 = performance.now();
-      while (!doc.entities.has('ent_live_hero') && performance.now() - t1 < 8000) await sleep(100);
+      // syncLiveIntoDoc mirrors objects one IPC round-trip at a time; wait for
+      // the whole example set, not just the first one.
+      while (!(doc.entities.has('ent_live_hero') && doc.entities.has('ent_live_floor') && doc.entities.has('ent_live_ring')) && performance.now() - t1 < 8000) await sleep(100);
       r.checks.previewEventLog = previewEvents.join(',');
       r.checks.projectMounted = live.mounted === true && live.handle?.hasScene === true && live.handle?.hasObjects === true;
       r.checks.liveObjectsMirrored = doc.entities.has('ent_live_hero') && doc.entities.has('ent_live_floor') && doc.entities.has('ent_live_ring');
