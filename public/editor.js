@@ -3,6 +3,8 @@
 import { SceneDocument, isUIComponent, newEntityId, COMPONENT_CATALOG } from '../src/doc.js';
 import { LogicGraph } from '../src/graph.js';
 import { GraphCanvas } from './graph-canvas.js';
+import { CodeGraphCanvas } from './codegraph-canvas.js';
+import { buildFunctionGraph, buildStatementGraph, renameFunction, writeNodeEdit } from '../src/codeparse.js';
 import { Bridge } from '../src/bridge.js';
 
 const doc = new SceneDocument();
@@ -587,12 +589,55 @@ function numberInput(val, onChange) {
   return i;
 }
 
+// Code links panel: source functions with two-way jumps. The function list is
+// derived from the active tab's text (including unsaved edits), so it stays
+// in step with what the user sees in the code editor.
+function renderCodeLinks(parent) {
+  const t = activeTab && tabs.get(activeTab);
+  const g = document.createElement('details');
+  g.className = 'insp-group code-links';
+  g.open = false;
+  const sum = document.createElement('summary');
+  sum.textContent = '代码链接' + (t ? ' · ' + baseName(activeTab) : '');
+  g.appendChild(sum);
+  const box = document.createElement('div');
+  box.className = 'fields';
+  if (!t) {
+    box.innerHTML = '<p class="empty">先打开一个代码文件</p>';
+  } else {
+    let funcs = [];
+    try { funcs = buildFunctionGraph(t.text).nodes; } catch { /* syntax errors: show nothing */ }
+    if (!funcs.length) box.innerHTML = '<p class="empty">没有找到函数</p>';
+    for (const f of funcs) {
+      const row = document.createElement('div');
+      row.className = 'code-link-row';
+      const name = document.createElement('span');
+      name.className = 'code-link-name';
+      name.textContent = f.name;
+      name.title = `${f.name}(${f.params.join(', ')}) · 第 ${f.line} 行`;
+      const toGraph = document.createElement('button');
+      toGraph.textContent = '图';
+      toGraph.title = '跳到逻辑图节点';
+      toGraph.onclick = () => focusCodeGraphNode(f.id, activeTab);
+      const toCode = document.createElement('button');
+      toCode.textContent = 'L' + f.line;
+      toCode.title = '跳到代码第 ' + f.line + ' 行';
+      toCode.onclick = () => jumpToCodeLine(f.line, activeTab);
+      row.append(name, toGraph, toCode);
+      box.appendChild(row);
+    }
+  }
+  g.appendChild(box);
+  parent.appendChild(g);
+}
+
 function renderInspector() {
   const body = document.getElementById('insp-body');
   body.innerHTML = '';
   const id = state.selected;
   if (!id || !doc.entities.has(id)) {
     body.innerHTML = '<p class="empty">选中一个节点以编辑属性</p>';
+    renderCodeLinks(body);
     return;
   }
   const e = doc.entities.get(id);
@@ -734,9 +779,16 @@ function renderInspector() {
     body.appendChild(g);
   }
 
+  // Code links: the current source file's functions, each with a two-way
+  // jump (graph node / source line). Folded by default so it stays compact.
+  renderCodeLinks(body);
+
   // "Add component" lives at the bottom of the inspector (Blender-style),
   // with the types grouped by layer. Types the entity already has are listed
   // but marked, since a second instance is usually a mistake.
+  // Live (project-mirrored) entities take no editor-added components: the
+  // project would not know what to do with them.
+  if (e.live) return;
   const addBar = document.createElement('div');
   addBar.className = 'insp-add-comp';
   const addBtn = document.createElement('button');
@@ -750,7 +802,7 @@ function renderInspector() {
 
 function openAddComponentMenu(anchor, entityId) {
   const e = doc.entities.get(entityId);
-  if (!e) return;
+  if (!e || e.live) return;
   const has = new Set([...e.components.values()].map((c) => c.type));
   openPopover(anchor, (el) => {
     el.innerHTML = '<div class="popover-title">添加组件</div>';
@@ -997,6 +1049,8 @@ async function openFile(path, { activate = true } = {}) {
     setView('code');
   }
   renderFiles();
+  renderInspector();
+  if (state.view === 'graph' && graphMode === 'code') loadCodeGraph();
 }
 
 // Write a dirty tab to disk. Called on save, tab switch and close.
@@ -1117,6 +1171,7 @@ function wireEditor() {
     setSaved('未保存', 'dirty');
     updateCursor();
     renderHighlight();
+    scheduleCodeGraphRefresh();
   });
   ta.addEventListener('keyup', updateCursor);
   ta.addEventListener('click', updateCursor);
@@ -1145,7 +1200,11 @@ function setView(v) {
   document.getElementById('editor-panel').classList.toggle('hidden', v !== 'code');
   document.getElementById('graph-panel').classList.toggle('hidden', v !== 'graph');
   if (v === 'viewport') { resize(); layoutPreview(); }
-  if (v === 'graph') { graphCanvas?.fit(); document.getElementById('graph-canvas')?.focus(); }
+  if (v === 'graph') {
+    if (graphMode === 'code') loadCodeGraph();
+    else graphCanvas?.fit();
+    document.getElementById('graph-canvas')?.focus();
+  }
   // BrowserView must not cover the code editor: layoutPreview() hides it
   // whenever the viewport pane is not the visible one.
   schedulePreviewLayout();
@@ -1711,11 +1770,18 @@ function inspectorPayload() {
   if (!e) return { type: 'inspector', entity: null };
   const LABELS = { ...FIELD_LABELS };
   const transform = ['position', 'rotation', 'scale'].map((key) => ({ key, label: LABELS[key] || key, type: 'vec3', value: [...e.transform[key]], fid: `fld_${e.id.slice(4)}_${key}` }));
-  const components = [...e.components.values()].map((c) => ({
-    id: c.id, type: c.type,
-    fields: Object.entries(c.fields).map(([k, v]) => ({ key: k, cid: c.id, label: LABELS[k] || k, value: v, fid: `fld_${c.id.slice(4)}_${k}`, type: typeof v === 'number' ? 'number' : typeof v === 'boolean' ? 'bool' : (typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v) ? 'color' : 'text') }))
-  }));
-  return { type: 'inspector', entity: { id: e.id, name: e.name, live: !!e.live } , transform, components };
+  const components = [...e.components.values()].map((c) => {
+    const isLive = c.type === 'LiveFields';
+    const schema = isLive ? (e.liveSchema || {}) : {};
+    return {
+      id: c.id, type: c.type, live: isLive,
+      fields: Object.entries(c.fields).map(([k, v]) => {
+        const s = schema[k] || {};
+        return { key: k, cid: c.id, label: s.label || LABELS[k] || k, value: v, fid: s.fid || `fld_${c.id.slice(4)}_${k}`, type: s.type || (typeof v === 'number' ? 'number' : typeof v === 'boolean' ? 'bool' : (typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v) ? 'color' : 'text')), options: s.options };
+      })
+    };
+  });
+  return { type: 'inspector', entity: { id: e.id, name: e.name, live: !!e.live }, transform, components };
 }
 
 function broadcastPanel(id) {
@@ -2858,22 +2924,243 @@ document.getElementById('btn-undo').onclick = doUndo;
 document.getElementById('btn-redo').onclick = doRedo;
 
 // ---- logic graph view --------------------------------------------------------------------
-let graphCanvas = null;
-function initGraphCanvas() {
-  if (graphCanvas) return;
+// Two sources share the same tab: "code" is a read-only map of the current
+// source file (function level, double-click to drill into statements); "free"
+// is the editable LogicGraph. Switching modes rebuilds the canvas so neither
+// one can leave stale DOM behind.
+let graphCanvas = null;      // GraphCanvas (free mode)
+let codeCanvas = null;       // CodeGraphCanvas (code mode)
+let graphMode = 'code';      // 'code' | 'free'
+let codeGraph = { file: null, mode: 'functions', fnId: null, data: null, src: '' };
+
+function clearGraphDom() {
   const root = document.getElementById('graph-canvas');
   if (!root) return;
-  graphCanvas = new GraphCanvas(root, graph, { onWarn: (m) => log('逻辑图: ' + m, 'warn') });
-  document.getElementById('graph-add').onclick = (ev) => {
-    const r = root.getBoundingClientRect();
-    graphCanvas.showMenu(r.left + r.width / 2 - 90, r.top + r.height / 2 - 60);
-  };
-  document.getElementById('graph-del').onclick = () => graphCanvas.deleteSelected();
-  document.getElementById('graph-fit').onclick = () => graphCanvas.fit();
+  root.querySelector('#graph-edges').textContent = '';
+  root.querySelector('#graph-nodes').textContent = '';
+  root.querySelector('#graph-wire').textContent = '';
+  const menu = document.getElementById('graph-menu');
+  if (menu) menu.classList.add('hidden');
 }
-initGraphCanvas();
-// Expose for selftest / probes.
-window.__lwGraph = { graph, canvas: () => graphCanvas };
+
+function ensureFreeCanvas() {
+  if (graphCanvas) return graphCanvas;
+  const root = document.getElementById('graph-canvas');
+  clearGraphDom();
+  graphCanvas = new GraphCanvas(root, graph, { onWarn: (m) => log('逻辑图: ' + m, 'warn') });
+  return graphCanvas;
+}
+
+function ensureCodeCanvas() {
+  if (codeCanvas) return codeCanvas;
+  const root = document.getElementById('graph-canvas');
+  clearGraphDom();
+  codeCanvas = new CodeGraphCanvas(root, {
+    onSelect: (n) => {
+      const crumb = document.getElementById('graph-crumb');
+      if (crumb) crumb.dataset.selected = n.id || '';
+    },
+    onDrill: (n) => drillIntoFunction(n.id),
+    onBack: () => backToFunctions(),
+    onEdit: (node, value) => applyCodeGraphEdit(node, value)
+  });
+  return codeCanvas;
+}
+
+// Two-way sync: a graph node edit is applied to the exact source span, then
+// written through the tab so the file on disk and the code editor stay in
+// lockstep. Syntax-breaking edits are rejected before touching the tab.
+async function applyCodeGraphEdit(node, value) {
+  const path = codeGraph.file || activeTab;
+  const t = path && tabs.get(path);
+  if (!t) { toast('没有打开的代码文件'); return; }
+  try {
+    // Offsets come from the graph snapshot. Re-parse the live text and find
+    // the matching node so edits never land at stale positions.
+    const src = t.text;
+    const fresh = buildFunctionGraph(src);
+    let nodeNow = fresh.nodes.find((n) => n.id === node.id);
+    if (!nodeNow) {
+      // Statement ids embed a line number, which shifts after any edit. Match
+      // by original text instead so a stale id still finds its statement.
+      const fn = fresh.functions.find((f) => node.id.startsWith('stmt_') ? f.id === codeGraph.fnId : f.id === node.id);
+      const pool = fn ? buildStatementGraph(src, fn).nodes : [];
+      nodeNow = pool.find((n) => n.id === node.id) || pool.find((n) => n.text === node.text) || null;
+    }
+    if (!nodeNow) throw new Error('节点已不存在于当前代码');
+    const next = writeNodeEdit(src, nodeNow, value);
+    t.text = next;
+    t.dirty = true;
+    setSaved('未保存', 'dirty');
+    renderTabs();
+    const ok = await flushTab(path);
+    if (!ok) { toast('写入失败'); return; }
+    log(`代码图已回写 ${node.edit.key} = ${value}`, 'ok');
+    if (state.view === 'graph') loadCodeGraph();
+    renderInspector();
+  } catch (err) {
+    log('回写失败: ' + err.message, 'err');
+    toast('回写失败: ' + err.message);
+  }
+}
+
+function newEl(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+}
+
+function renderGraphCrumb() {
+  const crumb = document.getElementById('graph-crumb');
+  if (!crumb) return;
+  crumb.textContent = '';
+  if (graphMode !== 'code') return;
+  crumb.appendChild(newEl('span', 'graph-source', codeGraph.file ? baseName(codeGraph.file) : '未打开代码'));
+  if (codeGraph.mode === 'statements') {
+    const back = newEl('button', '', '‹ 函数列表');
+    back.onclick = backToFunctions;
+    crumb.appendChild(back);
+    crumb.appendChild(newEl('span', '', '/ ' + (codeGraph.fnId || '')));
+  } else {
+    crumb.appendChild(newEl('span', '', '/ 函数级'));
+  }
+}
+
+function setGraphMode(mode) {
+  graphMode = mode;
+  document.getElementById('graph-mode-code').classList.toggle('active', mode === 'code');
+  document.getElementById('graph-mode-free').classList.toggle('active', mode === 'free');
+  for (const id of ['graph-add', 'graph-del']) document.getElementById(id).classList.toggle('hidden', mode !== 'free');
+  if (mode === 'free') {
+    codeCanvas = null;
+    ensureFreeCanvas();
+    const stat = document.getElementById('graph-stat');
+    if (stat) stat.textContent = graph.nodes.size + ' 节点 / ' + graph.edges.size + ' 连线';
+  } else {
+    graphCanvas = null;
+    ensureCodeCanvas();
+    loadCodeGraph();
+  }
+  renderGraphCrumb();
+}
+
+let codeGraphTimer = null;
+function scheduleCodeGraphRefresh() {
+  clearTimeout(codeGraphTimer);
+  codeGraphTimer = setTimeout(() => {
+    if (state.view === 'graph' && graphMode === 'code') loadCodeGraph();
+    const links = document.querySelector('#insp-body .code-links');
+    if (links) renderInspector();
+  }, 350);
+}
+
+function loadCodeGraph() {
+  const cc = ensureCodeCanvas();
+  const t = activeTab && tabs.get(activeTab);
+  if (!t) {
+    codeGraph = { file: null, mode: 'functions', fnId: null, data: { nodes: [], edges: [] }, src: '' };
+    cc.setData(codeGraph.data, 'functions');
+    renderGraphCrumb();
+    return;
+  }
+  const wasFn = codeGraph.fnId;
+  const src = t.text;
+  codeGraph.src = src;
+  codeGraph.file = activeTab;
+  try {
+    if (codeGraph.mode === 'statements' && wasFn) {
+      const fn = buildFunctionGraph(src).functions.find((f) => f.id === wasFn);
+      if (fn) {
+        codeGraph.data = buildStatementGraph(src, fn);
+        cc.setData(codeGraph.data, 'statements');
+        return renderGraphCrumb();
+      }
+      codeGraph.mode = 'functions';
+    }
+    codeGraph.data = buildFunctionGraph(src);
+    cc.setData(codeGraph.data, 'functions');
+  } catch (err) {
+    log('代码解析失败: ' + err.message, 'err');
+    codeGraph.data = { nodes: [], edges: [] };
+    cc.setData(codeGraph.data, 'functions');
+  }
+  renderGraphCrumb();
+}
+
+function drillIntoFunction(id) {
+  codeGraph.mode = 'statements';
+  codeGraph.fnId = id;
+  loadCodeGraph();
+  const node = codeGraph.data.nodes.find((n) => n.id === id);
+  if (node) jumpToCodeLine(node.line);
+}
+
+function backToFunctions() {
+  codeGraph.mode = 'functions';
+  codeGraph.fnId = null;
+  loadCodeGraph();
+}
+
+// Focus the code editor at a 1-based line (used by the inspector links and
+// by function drill-down).
+function jumpToCodeLine(line, file) {
+  const path = file || codeGraph.file || activeTab;
+  if (!path) { toast('没有打开的代码文件'); return; }
+  const open = tabs.has(path) ? Promise.resolve() : openFile(path, { activate: false });
+  open.then(() => {
+    if (activeTab !== path) { flushTab(activeTab); activeTab = path; renderTabs(); renderEditor(); }
+    setView('code');
+    const ta = codeEl();
+    const lines = ta.value.split('\n');
+    const pos = lines.slice(0, Math.max(0, (line || 1) - 1)).reduce((a, x) => a + x.length + 1, 0);
+    ta.focus();
+    ta.setSelectionRange(pos, pos + (lines[(line || 1) - 1] || '').length);
+    const lh = parseFloat(getComputedStyle(ta).lineHeight) || 18;
+    ta.scrollTop = Math.max(0, ((line || 1) - 4) * lh);
+    updateCursor?.();
+  });
+}
+
+// Jump from the inspector or the code graph to a function node and highlight it.
+function focusCodeGraphNode(id, file) {
+  if (file && file !== codeGraph.file) {
+    codeGraph.file = file;
+    const t = tabs.get(file);
+    if (t) codeGraph.src = t.text;
+  }
+  setGraphMode('code');
+  setView('graph');
+  loadCodeGraph();
+  if (codeGraph.mode === 'statements') backToFunctions();
+  codeCanvas?.focus(id);
+  renderGraphCrumb();
+}
+
+document.getElementById('graph-mode-code').onclick = () => setGraphMode('code');
+document.getElementById('graph-mode-free').onclick = () => setGraphMode('free');
+document.getElementById('graph-add').onclick = (ev) => {
+  const r = document.getElementById('graph-canvas').getBoundingClientRect();
+  graphCanvas?.showMenu(r.left + r.width / 2 - 90, r.top + r.height / 2 - 60);
+};
+document.getElementById('graph-del').onclick = () => graphCanvas?.deleteSelected();
+document.getElementById('graph-fit').onclick = () => {
+  if (graphMode === 'code') codeCanvas?.fit(); else graphCanvas?.fit();
+};
+setGraphMode('code');
+// Expose for selftest / probes. Module-scoped bindings are not global, so
+// expose explicit hooks rather than relying on accidental globals.
+window.__lwGraph = {
+  graph, canvas: () => graphCanvas, codeCanvas: () => codeCanvas,
+  codeGraph: () => codeGraph,
+  focusNode: focusCodeGraphNode, jumpLine: jumpToCodeLine, setMode: setGraphMode,
+  // test hooks
+  openFile, setView,
+  state: () => ({ view: state.view, mode: graphMode, activeTab }),
+  drill: drillIntoFunction, back: backToFunctions,
+  refresh: loadCodeGraph, edit: applyCodeGraphEdit,
+  tabs: () => [...tabs.keys()]
+};
 
 document.getElementById('btn-add-entity').onclick = () => {
   doc.beginAction('addEntity');

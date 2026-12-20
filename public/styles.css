@@ -721,3 +721,19 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .graph-menu button .gm-type { float: right; color: var(--dim); font-size: 10px; font-family: Consolas, monospace; margin-left: 12px; }
 .graph-nodes { position: absolute; inset: 0; pointer-events: none; }
 .graph-nodes .gnode { pointer-events: auto; }
+.cgnode { min-width: 0; }
+.cgnode .cg-title { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cgnode .cg-calls { padding: 2px 10px 5px; font-size: 10px; color: var(--dim); }
+.cgnode .cg-text { padding: 2px 10px 5px; font-size: 11px; color: var(--muted); font-family: Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cgnode .gtag { margin-left: auto; flex: none; }
+.graph-breadcrumb { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); padding: 0 10px; }
+.graph-breadcrumb button { font: inherit; font-size: 11px; color: var(--accent); background: transparent; border: 0; cursor: pointer; padding: 0; }
+.graph-breadcrumb button:hover { text-decoration: underline; }
+.graph-source { font-size: 11px; color: var(--dim); font-family: Consolas, monospace; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.code-links .code-link-row { display: flex; align-items: center; gap: 6px; padding: 2px 0; }
+.code-links .code-link-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: Consolas, monospace; font-size: 11px; color: var(--fg); }
+.code-links .code-link-row button { font: inherit; font-size: 10px; color: var(--muted); background: var(--bg3); border: 1px solid var(--border2); border-radius: 3px; padding: 1px 6px; cursor: pointer; }
+.code-links .code-link-row button:hover { color: var(--accent); border-color: var(--accent); }
+.cgnode .cg-edit { flex: 1; min-width: 0; font: inherit; font-size: 12px; font-weight: 600; color: var(--fg); background: transparent; border: 1px solid transparent; border-radius: 3px; padding: 1px 4px; }
+.cgnode .cg-edit:hover { border-color: var(--border2); background: var(--bg4); }
+.cgnode .cg-edit:focus { outline: none; border-color: var(--accent); background: var(--bg4); }

@@ -19,12 +19,13 @@
     "mcp": "node mcp/server.mjs"
   },
   "dependencies": {
+    "acorn": "^8.19.2",
     "three": "0.187.0"
   },
   "devDependencies": {
-    "esbuild": "0.28.2",
     "electron": "45.8.2",
-    "electron-builder": "^26.0.12"
+    "electron-builder": "^26.0.12",
+    "esbuild": "0.28.2"
   },
   "build": {
     "appId": "dev.loomweave.editor",
@@ -43,7 +44,9 @@
       "target": [
         {
           "target": "portable",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         }
       ]
     },

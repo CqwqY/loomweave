@@ -15,7 +15,7 @@ if (!existsSync(app)) {
   console.error('portable app not found at', app);
   process.exit(1);
 }
-for (const dir of ['electron', 'mcp', 'src', 'public', 'examples']) {
+for (const dir of ['electron', 'mcp', 'src', 'public', 'examples', 'vendor-acorn']) {
   const from = root + dir;
   const to = app + '/' + dir;
   if (!existsSync(from)) continue;

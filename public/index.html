@@ -189,8 +189,11 @@
         <section id="graph-panel" class="center-pane hidden">
           <div class="graph-toolbar">
             <span class="graph-title">逻辑图</span>
-            <button id="graph-add" class="graph-btn" title="添加节点 (在画布空白处双击亦可)">+ 添加节点</button>
-            <button id="graph-del" class="graph-btn" title="删除选中的节点或连线 (Delete)">删除</button>
+            <button id="graph-mode-code" class="graph-btn active" title="从当前代码文件生成">代码图</button>
+            <button id="graph-mode-free" class="graph-btn" title="自由编辑的逻辑节点图">节点图</button>
+            <span id="graph-crumb" class="graph-breadcrumb"></span>
+            <button id="graph-add" class="graph-btn hidden" title="添加节点 (在画布空白处双击亦可)">+ 添加节点</button>
+            <button id="graph-del" class="graph-btn hidden" title="删除选中的节点或连线 (Delete)">删除</button>
             <button id="graph-fit" class="graph-btn" title="缩放至适合窗口">适合窗口</button>
             <span id="graph-stat" class="graph-stat"></span>
           </div>
