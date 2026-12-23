@@ -8,6 +8,8 @@ import { buildFunctionGraph, buildStatementGraph, renameFunction, writeNodeEdit,
 import { createLexicon } from '../src/lexicon.js';
 import { Bridge } from '../src/bridge.js';
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 const doc = new SceneDocument();
 // Logic graph has its own document and undo stack: graph edits and scene edits
 // never interleave, so Ctrl+Z in the graph view only undoes graph work.
@@ -2083,6 +2085,7 @@ function shortDir(p) { return p ? p.split(/[\\/]/).pop() : ''; }
 async function applyWorkspace(dir) {
   // Tabs and the code graph belong to the previous root; clear them before
   // the new directory is applied so nothing from it carries over.
+  clearTimeout(sceneSaveTimer);
   closeAllTabs();
   fileState.dir = dir;
   hideWorkspaceHome();
@@ -2106,6 +2109,7 @@ async function applyWorkspace(dir) {
   } catch (err) { log(`场景文件解析失败: ${err.message}`, 'err'); }
   await renderFiles();
   await refreshProject();
+  renderSceneButton(); renderPlayButton();
   snapshotAndBroadcast('workspace');
 }
 
@@ -2141,10 +2145,14 @@ async function refreshProject() {
 function renderProjectHome() {
   const home = document.getElementById('project-home');
   const list = document.getElementById('ph-scenes');
-  const hasOpen = !!live.activeScene || live.mounted;
-  home.classList.toggle('hidden', hasOpen);
-  document.getElementById('preview-host').classList.toggle('hidden', !hasOpen);
-  overlayCanvas.style.display = hasOpen ? 'block' : 'none';
+  // A scene can be open for editing with no game running. The project home
+  // hides whenever a scene is open, but the project BrowserView only appears
+  // while Play has actually started the game.
+  const hasScene = !!live.activeScene || live.mounted;
+  const previewOn = live.mounted || !!live.previewStarting;
+  home.classList.toggle('hidden', hasScene);
+  document.getElementById('preview-host').classList.toggle('hidden', !previewOn);
+  overlayCanvas.style.display = previewOn ? 'block' : 'none';
   schedulePreviewLayout();
   list.innerHTML = '';
   if (!fileState.dir) {
@@ -2171,7 +2179,11 @@ function renderProjectHome() {
   }
 }
 
-async function openScene(s, { devUrl, write } = {}) {
+// Open a scene for editing. By default this does NOT start the game: the
+// editor's own viewport renders scene.loomweave.json with no game JS running.
+// Pass { run: true } (the Play button) to start the BrowserView on the
+// project's real entry source, or reload while it is already running.
+async function openScene(s, { devUrl, write, run = false } = {}) {
   const mode = s?.mode || document.getElementById('ph-mode').value;
   const entry = s?.entry || document.getElementById('ph-entry').value.trim();
   // A discovered scene is opened WITHOUT writing loomweave.project.json into
@@ -2181,12 +2193,25 @@ async function openScene(s, { devUrl, write } = {}) {
   const r = await lw().projectCreate({ mode, entry, scaffold: !s, write: write ?? !s, devUrl: devUrl || '' });
   if (!r?.ok) { toast('无法打开场景: ' + r.error); log(`打开场景失败: ${r.error}`, 'err'); live.error = r.error; return false; }
   live.config = r.value.config; live.origin = r.value.origin;
-  live.activeScene = s?.id || null; live.error = null; live.mounted = false; live.handle = null;
+  live.error = null;
   live.devUrl = devUrl || r.value.config?.devUrl || null;
   await loadLexiconFile();
-  await loadPreview();
-  log(`打开场景 ${s ? s.name : entry} (${mode.toUpperCase()}${r.value.persisted ? ', 已写入 loomweave.project.json' : ''})`, 'ok');
-  renderProjectHome();
+  // Reload the saved scene document so the editor's viewport shows exactly
+  // what is on disk, not stale live-mirror entities from a previous session.
+  const docRes = await lw().loadDoc('scene.loomweave.json');
+  let loaded = null;
+  if (docRes?.ok && docRes.value) { try { loaded = docRes.value; } catch { loaded = null; } }
+  await stopPreview({ silent: true });
+  live.activeScene = s?.id || null;
+  select(null);
+  try {
+    doc.load(loaded || { entities: [], root: { world: [], ui: [] } });
+    rebuildViews(); renderTree(); refreshPending();
+  } catch (err) { log(`场景文件解析失败: ${err.message}`, 'err'); }
+  if (run) await loadPreview();
+  else renderProjectHome();
+  renderSceneButton();
+  log(`打开场景 ${s ? s.name : entry} (${mode.toUpperCase()}${r.value.persisted ? ', 已写入 loomweave.project.json' : ''}${run ? ', 运行游戏' : ', 仅编辑'})`, 'ok');
   return true;
 }
 
@@ -2195,10 +2220,18 @@ async function openScene(s, { devUrl, write } = {}) {
 async function loadPreview() {
   const url = live.devUrl || live.origin;
   if (!url) { setPreviewStatus('项目没有可运行的地址', 'err'); return; }
-  live.mounted = false; live.handle = null; live.error = null;
+  live.mounted = false; live.handle = null; live.error = null; live.previewStarting = true;
   setPreviewStatus('加载中...', '');
+  renderProjectHome(); renderSceneButton();
   const r = await lw().previewOpen(url);
-  if (!r?.ok) { setPreviewStatus('无法启动预览: ' + (r.error || ''), 'err'); log(`预览启动失败: ${r.error}`, 'err'); return; }
+  if (!r?.ok) {
+    live.previewStarting = false;
+    setPreviewStatus('无法启动预览: ' + (r.error || ''), 'err'); log(`预览启动失败: ${r.error}`, 'err'); renderProjectHome(); return;
+  }
+  // Keep previewStarting until the entry calls mountLoomWeave(), so the host
+  // stays visible through the loading phase instead of flashing back to the
+  // editor viewport.
+  renderProjectHome();
   schedulePreviewLayout();
 }
 
@@ -2227,15 +2260,18 @@ async function onPreviewMessage(type, detail) {
   if (type === 'error') { live.error = String(detail || ''); setPreviewStatus('项目报错: ' + live.error.slice(0, 120), 'err'); log(`[项目错误] ${live.error}`, 'err'); return; }
   if (type === 'click') { handleLiveClick(detail); return; }
   if (type === 'mounted') {
-    live.mounted = true; live.handle = detail || {}; live.error = null; live.playing = false;
+    live.mounted = true; live.previewStarting = false; live.handle = detail || {}; live.error = null;
+    // A Play click may still be awaiting mount/setRunning; do not clear its
+    // starting flag here.
+    if (!live.playStarting) live.playing = false;
     setPreviewStatus(`已连接 (${detail?.mode || live.config?.mode || ''}): scene=${detail?.hasScene ? 'y' : 'n'} camera=${detail?.hasCamera ? 'y' : 'n'} canvas=${detail?.hasCanvas ? 'y' : 'n'} objects=${detail?.hasObjects ? 'y' : 'n'}`, 'on');
     log(`项目已挂载 LoomWeave: ${JSON.stringify(detail)}`, 'ok');
-    // Play mode is opt-in: only a project that exposes setRunning() gets the
-    // play button, so a plain Three.js scene never shows a logic-run control.
     liveExec('capabilities').then((caps) => {
+      // Play is the only way to start the game from edit mode, so its button
+      // stays visible even for a plain Three.js project without setRunning().
       live.caps = caps || {};
-      document.getElementById('btn-play').classList.toggle('hidden', !caps?.play);
-    }).catch(() => { document.getElementById('btn-play').classList.add('hidden'); });
+      renderPlayButton();
+    }).catch(() => { renderPlayButton(); });
     renderPlayButton();
     renderSceneButton();
     try {
@@ -2565,25 +2601,41 @@ function initProjectHome() {
   };
   document.getElementById('btn-preview-reload').onclick = () => { if (live.activeScene || live.mounted) loadPreview(); };
   document.getElementById('btn-preview-detach').onclick = () => stopPreview();
-  // Play mode: hand the pointer to the project (pointer lock + its HUD) and
-  // suspend the editor's selection / gizmo / orbit until the round ends or
-  // Play (logic run): hand the pointer to the project (pointer lock + its
-  // HUD) and suspend the editor's selection / gizmo / orbit until the round
-  // ends or the user presses stop. The project stays mounted, so the
-  // hierarchy and inspector keep working; only pointer consumption stops.
+  // Play is the only place that starts the project's real source file.
   // Edit mode is a clean cut: no game UI, no game logic, no interaction.
   document.getElementById('btn-play').onclick = async () => {
-    if (!live.mounted) return;
-    if (live.playing) { await endPlay('用户停止'); return; }
-    const caps = live.caps || await liveExec('capabilities').catch(() => null);
-    if (!caps?.play) { toast('项目不支持播放 (需要在 mount 里提供 setRunning)'); return; }
-    select(null);
-    const r = await liveExec('setRunning', true);
-    if (r == null) { toast('项目拒绝进入播放'); return; }
-    live.playing = true;
+    if (live.playing || live.playStarting) { await endPlay('用户停止'); return; }
+    if (!fileState.dir) return toast('先打开工作目录');
+    const t0 = performance.now();
+    live.playStarting = true;
     renderPlayButton();
-    setPreviewStatus('播放中 - Esc 暂停 / 停止键回到编辑', 'on');
-    log('播放：项目逻辑运行中，编辑器的选择与移动已暂停', 'ok');
+    const fail = (msg) => { live.playStarting = false; live.playing = false; renderPlayButton(); toast(msg); };
+    try {
+      // Save the edited scene first so the game mounts the current document.
+      const saved = await lw().saveDoc('scene.loomweave.json', doc.serialize());
+      if (!saved?.ok) { fail('场景保存失败: ' + (saved?.error || '')); return; }
+      live.caps = null;
+      if (!live.activeScene) {
+        const ok = await openScene(live.scenes[0] || null, { run: true });
+        if (!ok) { fail('无法打开场景'); return; }
+      } else await loadPreview();
+      // Wait for mountLoomWeave() from the project's entry to arrive.
+      while (!live.mounted && performance.now() - t0 < 15000) await sleep(100);
+      if (!live.mounted) { fail('游戏源文件未挂载'); return; }
+      const caps = live.caps || await liveExec('capabilities').catch(() => null);
+      live.caps = caps || {};
+      if (caps?.play) await liveExec('setRunning', true);
+      live.playStarting = false;
+      live.playing = true;
+      select(null);
+      renderPlayButton();
+      overlayLastShape = '';
+      setPreviewStatus('播放中 - 点停止回到场景编辑', 'on');
+      log(`播放：已运行项目源文件 (${live.config?.entry || 'entry'})，游戏接管输入`, 'ok');
+    } catch (err) {
+      log(`播放失败: ${err && err.stack || err}`, 'err');
+      fail('播放失败: ' + (err?.message || err));
+    }
   };
   // Scene open/close: the embedded browser shows (or hides) the project's
   // real scene inside the editor. This is NOT a run toggle; game logic is
@@ -2625,18 +2677,18 @@ function initProjectHome() {
 
 function renderPlayButton() {
   const b = document.getElementById('btn-play');
-  b.classList.toggle('running', !!live.playing);
-  b.innerHTML = live.playing ? '&#9632; 停止' : '&#9654; 播放';
-  b.title = live.playing ? '停止：项目逻辑回到空闲，编辑器的选择/移动恢复' : '播放：运行项目的游戏逻辑 (项目接管鼠标与键盘)，编辑器的选择/移动暂停';
+  const on = !!(live.playing || live.playStarting);
+  b.classList.toggle('running', on);
+  b.innerHTML = on ? '&#9632; 停止' : '&#9654; 播放';
+  b.title = on ? '停止：关闭游戏，回到场景编辑' : '播放：保存场景并运行项目源文件；编辑时不启动游戏';
+  b.classList.toggle('hidden', !fileState.dir);
 }
 async function endPlay(reason) {
-  if (!live.playing) return;
-  live.playing = false;
-  await liveExec('setRunning', false);
-  renderPlayButton();
-  overlayLastShape = '';
+  // Stopping Play closes the BrowserView completely: the editor's own
+  // viewport takes over and no game JS stays alive in edit mode.
+  await stopGame();
   setPreviewStatus('编辑模式', 'on');
-  log(`已停止播放，回到编辑模式 (${reason})`, 'ok');
+  log(`已停止播放，回到场景编辑 (${reason})`, 'ok');
 }
 
 // Scene toggle (open/close the project's view inside the editor). Shown as
@@ -2646,33 +2698,34 @@ function renderSceneButton() {
   const open = !!(live.activeScene || live.mounted);
   b.classList.toggle('open', open);
   b.textContent = open ? '关闭场景' : '打开场景';
+  renderPlayButton();
 }
 
-async function stopPreview({ silent = false } = {}) {
+// Stop the running game (BrowserView) but keep the scene document open for
+// editing: back to the editor's own WebGL viewport, no game JS running.
+async function stopGame() {
   live.playing = false;
-  renderPlayButton();
-  document.getElementById('btn-play').classList.add('hidden');
+  live.playStarting = false;
   await lw().previewClose();
-  live.activeScene = null; live.mounted = false; live.devUrl = null; live.handle = null; liveCam = null;
-  // Remove the mirror entities: they are views of the project's objects and
-  // have no meaning once the project is closed.
-  // Live entities stay in the document when the scene closes: their
-  // LiveFields hold the values the user tuned in the inspector, and the next
-  // time the scene opens syncLiveIntoDoc pushes them back into the project
-  // before reading anything. Removing them here would silently discard
-  // every inspector edit on close/reopen. Only the per-mount runtime handles
-  // (bounds / edges used for the selection outline) are dropped.
+  live.mounted = false; live.previewStarting = false; live.devUrl = null; live.handle = null; liveCam = null;
   applyingRemote = true;
   for (const e of doc.entities.values()) {
     if (!e.live) continue;
     delete e.liveBounds; delete e.liveEdges; delete e.liveCorners;
   }
   applyingRemote = false;
+  overlayLastShape = '';
   select(null);
   rebuildViews(); renderTree();
+  renderProjectHome(); renderSceneButton(); renderPlayButton();
+}
+
+async function stopPreview({ silent = false } = {}) {
+  await stopGame();
+  document.getElementById('btn-play').classList.add('hidden');
+  live.activeScene = null;
   renderProjectHome();
   if (!silent) log('已关闭场景', '');
-  renderSceneButton();
 }
 
 // Keep the main-process BrowserView aligned with #preview-browser-host. The
@@ -2688,7 +2741,7 @@ function schedulePreviewLayout(force) { clearTimeout(previewLayoutTimer); previe
 function pushOverlayState() { schedulePreviewLayout(true); }
 function domOverlayOpen() { return !!document.querySelector('.modal-mask, .popover, #ctx-menu:not(.hidden)'); }
 async function layoutPreview() {
-  const running = live.activeScene || live.mounted;
+  const running = live.mounted;
   if (!running || !lw()?.previewBounds) return;
   const host = document.getElementById('preview-browser-host');
   const r = host.getBoundingClientRect();
@@ -2871,6 +2924,25 @@ function awaitableWorkspace(dir) {
   });
 }
 
+// Scene document autosave: every human edit (inspector field, transform,
+// add component, accepted AI suggestion) lands in scene.loomweave.json so
+// the next Play runs the game with exactly what the user edited.
+let sceneSaveTimer = null;
+function scheduleSceneSave() {
+  if (!fileState.dir) return;
+  const dir = fileState.dir;
+  clearTimeout(sceneSaveTimer);
+  sceneSaveTimer = setTimeout(async () => {
+    sceneSaveTimer = null;
+    // A workspace switch may have happened during the debounce window; never
+    // write the old scene document into the new workspace.
+    if (fileState.dir !== dir) return;
+    const r = await lw().saveDoc('scene.loomweave.json', doc.serialize());
+    if (r?.ok) log('场景已自动保存', '');
+    else if (r?.error) log('场景自动保存失败: ' + r.error, 'err');
+  }, 250);
+}
+
 // Every human-side change is pushed to the hub so MCP clients stay current.
 doc.subscribe((evt) => {
   if (applyingRemote) return;
@@ -2883,6 +2955,7 @@ doc.subscribe((evt) => {
   // defer one tick so the re-render that follows the event has happened.
   if (winState.torn.length) setTimeout(broadcastAllPanels, 0);
   if (evt.source === 'ai') return;
+  if (evt.type !== 'load') scheduleSceneSave();
   snapshotAndBroadcast('human');
 });
 
@@ -3312,7 +3385,7 @@ window.__lwGraph = {
   codeGraph: () => codeGraph,
   focusNode: focusCodeGraphNode, jumpLine: jumpToCodeLine, setMode: setGraphMode,
   // test hooks
-  openFile, setView,
+  openFile, setView, openScene, stopGame, select, live: () => live, events: () => previewEvents,
   state: () => ({ view: state.view, mode: graphMode, activeTab }),
   drill: drillIntoFunction, back: backToFunctions,
   refresh: loadCodeGraph, edit: applyCodeGraphEdit,
@@ -3625,13 +3698,37 @@ if (new URLSearchParams(location.search).has('selftest')) {
       r.checks.sceneModeDetected = list[0]?.mode === '3d';
       r.checks.sceneGroupsImports = list[0]?.files.includes('src/main.js');
       r.checks.projectHomeListsScenes = document.querySelectorAll('#ph-scenes .ph-scene').length === list.length && !document.getElementById('project-home').classList.contains('hidden');
-      // Open the discovered scene: the static server starts and a BrowserView
-      // (separate process) loads it. Mounting needs the real project to call
-      // mountLoomWeave(); the bundled example does.
-      const opened = await openScene(list[0]);
+      // Opening a scene is pure editing: no game JS runs until Play.
+      const openedEdit = await openScene(list[0]);
+      r.checks.sceneOpensForEdit = openedEdit === true && live.mounted === false
+        && document.getElementById('preview-host').classList.contains('hidden')
+        && document.getElementById('project-home').classList.contains('hidden')
+        && doc.entities.size > 0
+        && !document.getElementById('btn-play').classList.contains('hidden');
+      // Inspector edits apply immediately (rebuildViews) and autosave to
+      // scene.loomweave.json, so Play starts from the edited document.
+      const editE = [...doc.entities.values()].find((e) => e.components.size && [...e.components.values()].some((c) => c.type === 'MeshRenderer' && c.fields.color));
+      const editComp = editE && [...editE.components.values()].find((c) => c.type === 'MeshRenderer');
+      const origColor = editComp?.fields.color;
+      if (editE && editComp) {
+        doc.setField(editE.id, editComp.id, 'color', '#abcdef', { source: 'human' });
+        onFieldChanged(editE.id);
+        await sleep(450);
+        const savedDoc = await lw().loadDoc('scene.loomweave.json');
+        const savedE = savedDoc?.value?.entities?.find((e) => e.id === editE.id);
+        r.checks.inspectorEditAutosaves = savedE?.components?.some((c) => c.type === 'MeshRenderer' && c.fields.color === '#abcdef') === true;
+        doc.setField(editE.id, editComp.id, 'color', origColor, { source: 'human' });
+        onFieldChanged(editE.id);
+        await sleep(450);
+      } else r.checks.inspectorEditAutosaves = false;
+      // Play (run: true) starts the static server and BrowserView on the
+      // project's real entry. Mounting needs mountLoomWeave(); the example does.
+      const opened = await openScene(list[0], { run: true });
       r.checks.sceneOpens = opened === true && !!live.origin && /^http:\/\/127\.0\.0\.1:\d+$/.test(live.origin);
       const entryResp = await fetch(live.origin + '/__entry');
       r.checks.sceneEntryServed = entryResp.status === 200 && /mount|THREE/.test(await entryResp.text());
+      const shellResp = await fetch(live.origin + '/');
+      r.checks.shellInjectsSceneDoc = /<script id="loomweave-scene" type="application\/json">/.test(await shellResp.text());
       r.checks.previewHostVisible = !document.getElementById('preview-host').classList.contains('hidden');
       const t0 = performance.now();
       while (!live.mounted && performance.now() - t0 < 15000) await sleep(100);
@@ -3760,9 +3857,10 @@ if (new URLSearchParams(location.search).has('selftest')) {
         const skyTop = await liveExec('writeField', 'sky', 'top', '#112233');
         r.checks.fpsSkyWrites = skyTop === '#112233';
       } else {
-      // A project without setRunning (three-starter) gets no play control:
-      // play is strictly a logic-run toggle, never a scene toggle.
-      r.checks.playHiddenWithoutSetRunning = document.getElementById('btn-play').classList.contains('hidden') === true && live.caps?.play === false;
+      // Play is always available while a workspace is open: it is the only
+      // action that starts the project's real source file, regardless of
+      // whether the entry exposes setRunning().
+      r.checks.playVisibleWithoutSetRunning = document.getElementById('btn-play').classList.contains('hidden') === false && live.caps?.play === false;
       r.checks.liveObjectsMirrored = doc.entities.has('ent_live_hero') && doc.entities.has('ent_live_floor') && doc.entities.has('ent_live_ring');
       const heroE = doc.entities.get('ent_live_hero');
       r.checks.liveTransformRead = !!heroE && heroE.transform.position[0] === 0 && heroE.transform.position[1] === 1;

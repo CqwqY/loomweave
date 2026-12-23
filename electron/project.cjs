@@ -99,8 +99,7 @@ class Project {
     const root = this.ws.root;
     if (!root) throw new Error('no workspace open');
     this.threeDir = cfg.devUrl ? null : this.resolveThreeDir(root);
-    const html = this.shellHtml(cfg);
-    const server = http.createServer((req, res) => this._onRequest(req, res, html));
+    const server = http.createServer((req, res) => this._onRequest(req, res));
     await new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(0, '127.0.0.1', () => resolve());
@@ -166,6 +165,16 @@ class Project {
     // entry does not re-export it.
     const threeUrl = '/__three/build/three.module.js';
     const head = `<script type="importmap">{"imports":{"${cfg.three}":"${threeUrl}","three/addons/":"/__three/examples/jsm/"}}</script>`;
+    // The saved scene document is what the user edited in the editor. Inject
+    // it as #loomweave-scene before the entry runs, so mount() builds the
+    // real scene instead of falling back to hardcoded demo content.
+    let sceneTag = '';
+    try {
+      const rel = this.ws.resolve('scene.loomweave.json');
+      const raw = fs.readFileSync(rel, 'utf8');
+      const safe = raw.replace(/<\/script/gi, '<\\/script');
+      sceneTag = `<script id="loomweave-scene" type="application/json">${safe}</script>`;
+    } catch { /* no saved scene yet: the entry uses its own fallback */ }
     const body = `<script type="module">
   import * as entry from '/__entry';
   if (entry && typeof entry.mount === 'function') {
@@ -180,11 +189,11 @@ class Project {
     return `<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>LoomWeave preview</title>
 <style>html,body{margin:0;height:100%;background:#050505;overflow:hidden}canvas{display:block}</style>
-${head}
+${head}${sceneTag}
 </head><body>${body}</body></html>`;
   }
 
-  _onRequest(req, res, html) {
+  _onRequest(req, res) {
     const url = new URL(req.url, 'http://x');
     // The editor page is loaded from file://, so the preview server must
     // allow cross-origin reads (module imports and selftest fetches).
@@ -200,7 +209,12 @@ ${head}
       res.end(buf);
     };
     if (req.method === 'OPTIONS') return send(204, '');
-    if (url.pathname === '/' || url.pathname === '/index.html') return send(200, html, 'text/html; charset=utf-8');
+    if (url.pathname === '/' || url.pathname === '/index.html') {
+      // Re-read scene.loomweave.json on every shell load: edits made in the
+      // editor after the server started must reach the next Play without a
+      // server restart.
+      return send(200, this.shellHtml(this.config), 'text/html; charset=utf-8');
+    }
     // Three.js package: served verbatim from the resolved directory.
     if (url.pathname.startsWith('/__three/')) {
       // The three package is served verbatim: rewriting inside it would

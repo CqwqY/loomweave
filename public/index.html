@@ -59,7 +59,7 @@
         </div>
         <span class="tabbar-tools">
           <button id="btn-preview-browser" class="scene" title="在编辑器内打开/关闭项目场景 (F5)">打开场景</button>
-          <button id="btn-play" class="run hidden" title="播放：运行项目的游戏逻辑 (项目接管鼠标与键盘)；停止：回到编辑">&#9654; 播放</button>
+          <button id="btn-play" class="run hidden" title="播放：保存场景并运行项目源文件；停止：关闭游戏回到场景编辑">&#9654; 播放</button>
           <button id="btn-preview-external" title="在系统浏览器打开">&#8689; 外部浏览器</button>
         </span>
       </div>
@@ -145,7 +145,7 @@
             </div>
             <div id="project-home" class="project-home hidden">
               <h1>场景</h1>
-              <p class="lead">从当前工作目录的 import 图里识别出的场景。点开即在右侧运行你的真实代码（TS 即时剥类型，three 用项目自己的依赖）。</p>
+              <p class="lead">从当前工作目录的 import 图里识别出的场景。点开进入纯场景编辑（不运行游戏）；点「播放」才加载项目源文件运行。</p>
               <div id="ph-scenes" class="ph-scenes"></div>
               <details class="ph-advanced">
                 <summary>没有识别到？手动新建或连接</summary>
