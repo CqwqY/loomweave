@@ -224,17 +224,26 @@
       </div>
     </section>
 
-    <!-- Right: hierarchy (top) + inspector (bottom) -->
+    <!-- Right: 3D hierarchy (top) + independent UI editor (middle) + inspector (bottom) -->
     <aside id="right-col" class="panel">
       <div id="hierarchy" class="side-section">
         <div class="panel-header">
           <span>层级</span>
           <span class="panel-tools">
             <label class="layer-toggle-inline" title="显示世界层"><input type="checkbox" id="layer-world" checked />世界</label>
-            <label class="layer-toggle-inline" title="显示 UI 层"><input type="checkbox" id="layer-ui" checked />UI</label>
           </span>
         </div>
         <div id="tree" class="tree"></div>
+      </div>
+      <div id="ui-editor" class="side-section">
+        <div class="panel-header">
+          <span>UI 编辑</span>
+          <span class="panel-tools">
+            <button id="btn-ui-add" title="添加 UI 元素">+ UI</button>
+            <button id="btn-ui-window" title="把 UI 编辑拆成独立窗口">独立窗</button>
+          </span>
+        </div>
+        <div id="ui-tree" class="tree"></div>
       </div>
       <div id="inspector" class="side-section">
         <div class="panel-header"><span>检查器</span></div>

@@ -61,10 +61,10 @@ function start() {
 }
 
 function title() {
-  return { files: '资源管理器', console: '控制台', hierarchy: '层级', inspector: '检查器' }[PANEL] || PANEL;
+  return { files: '资源管理器', console: '控制台', hierarchy: '层级', ui: 'UI 编辑', inspector: '检查器' }[PANEL] || PANEL;
 }
 function panelEl() {
-  return { files: document.getElementById('files'), console: document.getElementById('console'), hierarchy: document.getElementById('hierarchy'), inspector: document.getElementById('inspector') }[PANEL];
+  return { files: document.getElementById('files'), console: document.getElementById('console'), hierarchy: document.getElementById('hierarchy'), ui: document.getElementById('ui-editor'), inspector: document.getElementById('inspector') }[PANEL];
 }
 
 function onMain(msg) {

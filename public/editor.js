@@ -489,6 +489,43 @@ function select(id) {
 
 // ---- hierarchy tree -------------------------------------------------------------
 
+// UI entities are edited in their own window, stripped from the 3D scene and
+// its hierarchy. A 2D project is the exception: its UI *is* the game scene,
+// so it stays in the main hierarchy as usual.
+function is2DGame() { return live.config?.mode === '2d'; }
+
+function renderUiTree() {
+  const box = document.getElementById('ui-tree');
+  if (!box) return;
+  box.innerHTML = '';
+  const ids = is2DGame() ? [] : doc.root.ui;
+  if (!ids.length) {
+    const empty = document.createElement('div');
+    empty.className = 'tree-empty';
+    empty.textContent = is2DGame() ? '2D 项目：UI 在本场景层级中' : '暂无 UI 元素（点 + UI 添加）';
+    box.appendChild(empty);
+    return;
+  }
+  const mk = (id, depth) => {
+    const e = doc.entities.get(id);
+    if (!e) return;
+    const div = document.createElement('div');
+    div.className = 'tree-item' + (e.id === state.selected ? ' selected' : '') + (e.pending ? ' pending-node' : '') + (depth > 0 ? ' child' : '');
+    div.dataset.act = 'select'; div.dataset.id = e.id;
+    div.textContent = e.name;
+    div.title = `${e.name} (UI 层)`;
+    div.addEventListener('click', () => select(e.id));
+    box.appendChild(div);
+    for (const cid of e.children) if (doc.entities.has(cid)) mk(cid, depth + 1);
+  };
+  for (const id of ids) mk(id, 0);
+}
+
+function applyUiPanelVisibility() {
+  const el = document.getElementById('ui-editor');
+  if (el) el.classList.toggle('hidden-window', is2DGame() || isHidden('ui'));
+}
+
 function renderTree() {
   const tree = document.getElementById('tree');
   tree.innerHTML = '';
@@ -496,6 +533,7 @@ function renderTree() {
   // objects (mirror entities) plus entities created in this session, never
   // the stale local document from before the project was opened.
   const liveOnly = live.mounted;
+  const is2D = is2DGame();
   const mk = (e, depth) => {
     if (liveOnly && !e.live && !e.local && !e.pending) return;
     const div = document.createElement('div');
@@ -514,7 +552,8 @@ function renderTree() {
     tree.appendChild(div);
     for (const cid of e.children) if (doc.entities.has(cid)) mk(doc.entities.get(cid), depth + 1);
   };
-  for (const [key, label] of [['world', '世界层'], ['ui', 'UI 层']]) {
+  // 3D: UI lives in the independent UI editor window, never in the 3D tree.
+  for (const [key, label] of (is2D ? [['world', '世界层'], ['ui', 'UI 层']] : [['world', '世界层']])) {
     const before = tree.childNodes.length;
     const g = document.createElement('div');
     g.className = 'tree-group';
@@ -530,6 +569,8 @@ function renderTree() {
     empty.textContent = '项目未登记 objects（在 mountLoomWeave 里传 objects:{id:obj}）';
     tree.appendChild(empty);
   }
+  renderUiTree();
+  applyUiPanelVisibility();
 }
 
 // ---- inspector -------------------------------------------------------------------
@@ -1676,6 +1717,7 @@ const WINDOWS = {
   code:      { el: 'editor-panel',  title: '代码',   noFloat: true },
   console:   { el: 'console',       title: '控制台' },
   hierarchy: { el: 'hierarchy',     title: '层级' },
+  ui:        { el: 'ui-editor',     title: 'UI 编辑' },
   inspector: { el: 'inspector',     title: '检查器' },
 };
 const WIN_LAYOUT_KEY = 'lw.windows.v2';
@@ -1702,7 +1744,7 @@ function relayoutDocks() {
   if (hierOut && !inspOut) { set(hier, ''); set(insp, '1 1 0'); }
   else if (inspOut && !hierOut) { set(hier, '1 1 0'); set(insp, ''); }
   else { set(hier, ''); set(insp, ''); }
-  const rightGone = hierOut && inspOut;
+  const rightGone = hierOut && inspOut && (isOut('ui') || is2DGame());
   const filesOut = isOut('files');
   ws.style.gridTemplateColumns = filesOut
     ? '0px minmax(0, 1fr) ' + (rightGone ? '0px' : '300px')
@@ -1718,6 +1760,7 @@ function applyWinLayout() {
     el.classList.toggle('hidden-window', isHidden(id));
     el.classList.toggle('torn-window', isTorn(id));
   }
+  applyUiPanelVisibility();
   relayoutDocks();
   // The project BrowserView is positioned from DOM rects; a pane that just
   // hid, tore out or docked moved those rects.
@@ -1795,6 +1838,7 @@ function panelContainerHtml(id) {
   if (id === 'console') return `<div class="panel-header">${headHtml(el)}</div><div id="console-body" class="tab-body"><div id="log-list" class="log-list">${document.getElementById('log-list')?.innerHTML || ''}</div></div>`;
   if (id === 'files') return `<div class="panel-header">${headHtml(el)}</div><div id="file-tree" class="file-tree">${document.getElementById('file-tree')?.innerHTML || ''}</div>`;
   if (id === 'hierarchy') return `<div class="panel-header">${headHtml(el)}</div><div id="tree" class="tree">${document.getElementById('tree')?.innerHTML || ''}</div>`;
+  if (id === 'ui') return `<div class="panel-header">${headHtml(el)}</div><div id="ui-tree" class="tree">${document.getElementById('ui-tree')?.innerHTML || ''}</div>`;
   return el.innerHTML;
 }
 function headHtml(el) {
@@ -3424,7 +3468,19 @@ document.getElementById('btn-export').onclick = async () => {
 };
 
 document.getElementById('layer-world').onchange = (e) => { state.layerVisible.world = e.target.checked; rebuildViews(); };
-document.getElementById('layer-ui').onchange = (e) => { state.layerVisible.ui = e.target.checked; rebuildViews(); };
+// UI is edited in its own window/panel, never in the 3D scene.
+document.getElementById('btn-ui-add').onclick = () => {
+  if (is2DGame()) return toast('2D 项目请在其场景层级里添加 UI');
+  doc.beginAction('addUi');
+  const e = doc.addEntity({ name: 'UI 元素', layer: 'ui' });
+  doc.addComponent(e.id, 'Image', {});
+  doc.endAction();
+  select(e.id);
+  log('已添加 UI 元素（独立编辑窗）', 'ok');
+};
+document.getElementById('btn-ui-window').onclick = () => {
+  if (isTorn('ui')) dockBack('ui'); else tearOut('ui');
+};
 
 document.getElementById('btn-new-file').onclick = () => newFile();
 document.getElementById('btn-new-dir').onclick = () => newDir();

@@ -354,7 +354,7 @@ function createWindow() {
 // no state: it renders what the main window broadcasts and sends user
 // actions back. The main process relays messages and watches the panel's
 // position so dragging it back over its dock re-attaches it.
-const PANEL_TITLES = { files: '资源管理器', console: '控制台', hierarchy: '层级', inspector: '检查器' };
+const PANEL_TITLES = { files: '资源管理器', console: '控制台', hierarchy: '层级', ui: 'UI 编辑', inspector: '检查器' };
 const panels = new Map();   // id -> { win, id }
 let mainWindow = null;
 
@@ -410,7 +410,7 @@ function nudgeOutOfDock(id, bounds) {
   const fits = (x) => x >= wa.x && x + w <= wa.x + wa.width;
   // Right-column panels go right of the main window; the explorer goes left;
   // the console goes below if there is room, otherwise right.
-  const preferRight = id === 'hierarchy' || id === 'inspector' || id === 'console';
+  const preferRight = id === 'hierarchy' || id === 'ui' || id === 'inspector' || id === 'console';
   let left = preferRight ? mainR + 16 : mainL - w - 16;
   if (!fits(left)) left = preferRight ? mainL - w - 16 : mainR + 16;
   if (!fits(left)) left = wa.x + wa.width - w;

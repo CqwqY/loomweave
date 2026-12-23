@@ -120,11 +120,13 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 #files { border-right: 1px solid var(--border); }
 #right-col { border-left: 1px solid var(--border); }
 
-/* Right column: hierarchy stacked on top of the inspector, sharing one panel. */
+/* Right column: 3D hierarchy, independent UI editor, inspector. */
 .side-section { display: flex; flex-direction: column; min-height: 0; }
-#hierarchy { flex: 0 0 42%; border-bottom: 1px solid var(--border); }
+#hierarchy { flex: 0 0 32%; border-bottom: 1px solid var(--border); }
+#ui-editor { flex: 0 0 22%; border-bottom: 1px solid var(--border); }
 #inspector { flex: 1 1 0; }
-#hierarchy .tree { flex: 1; }
+#hierarchy .tree, #ui-editor .tree { flex: 1; }
+#ui-editor .panel-tools button { font-size: 11px; padding: 0 6px; }
 
 /* ---- center column: view tabs + viewport / code panes + console ---- */
 #center { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg); }
