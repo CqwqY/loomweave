@@ -6,7 +6,7 @@
 
 ## 待修复
 
-（无）
+- [ ] **编辑态 2D/UI 层不渲染（写入 scene.loomweave.json 却不走渲染流程）** - 现象：`public/editor.js:192` 的 `rebuildViews()` 直接 `if (e.layer === 'ui') continue;`，注释写着"UI layer renders in the 2D canvas"，但代码里并没有这个 2D 场景画布；`#vp-seg` 切到 2D 只是把 `camera` 换成 `ortho`、隐藏 grid/axes，仍用同一个 WebGL 渲染器；`#edit-overlay` 是 Canvas2D，但只用于项目挂载时的选择框/gizmo 覆盖层，纯编辑态 `display:none`。结果：UI 层实体（Image/Button/Text/InputField/Slider/Toggle/ScrollView）和 2D 场景在编辑视口完全不可见、无法点选，只有层级/检查器有记录。期望：编辑态新增真正的 2D Canvas 渲染路径（至少按 transform/尺寸/颜色画矩形与文本，支持点选），使 UI 层与 2D 场景和 3D 一样走渲染流程。状态：已记录，待确认后实现
 
 ## 已修复
 
@@ -33,5 +33,5 @@
 
 ## 待确认 / 低优先
 
-- [ ] **UI 层节点在 2D 视口有渲染但无布局引擎** - 节点能显示，但没有自动排版能力。状态：记录
+- [ ] **UI 层节点无布局引擎** - 即使补上 2D 渲染，也还没有自动排版/锚点能力。状态：记录
 - [ ] **资源面板仅占位** - 资源面板无实际功能。状态：记录
