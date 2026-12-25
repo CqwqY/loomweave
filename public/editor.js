@@ -22,10 +22,13 @@ const state = {
   vp: '3d',                // 3d | 2d
   gizmo: 'translate',      // translate | rotate | scale | rect
   selected: null,
+  uiSelected: null,        // uid of a detected HTML/code-rendered UI element
   view: 'viewport',        // viewport | code (which center pane is showing)
   layerVisible: { world: true, ui: true },
   aiPermission: 'pending'  // readonly | write | pending
 };
+// Detected UI elements from the running project page (real DOM, no manual add).
+const liveUI = { list: [], desc: null };
 
 // ---- viewport (Three.js) ------------------------------------------------------
 
@@ -51,8 +54,6 @@ const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x050505);
 const grid = new THREE.GridHelper(40, 40, 0x2a2a2a, 0x1a1a1a);
 scene.add(grid);
-const axes = new THREE.AxesHelper(2);
-scene.add(axes);
 
 const persp = new THREE.PerspectiveCamera(60, 1, 0.1, 500);
 persp.position.set(6, 5, 8);
@@ -128,7 +129,8 @@ async function pick(e) {
   pointer.x = ((e.clientX - r.left) / r.width) * 2 - 1;
   pointer.y = -((e.clientY - r.top) / r.height) * 2 + 1;
   raycaster.setFromCamera(pointer, camera);
-  const hits = raycaster.intersectObjects(viewObjects, false);
+  // intersectObjects expects an array; viewObjects is a Map (entityId -> Object3D).
+  const hits = raycaster.intersectObjects([...viewObjects.values()], false);
   if (hits.length) select(hits[0].object.userData.entityId);
   else select(null);
 }
@@ -163,9 +165,9 @@ function buildObject(entity) {
   } else if (light) {
     obj = new THREE.DirectionalLight(light.fields.color, Number(light.fields.intensity) || 1);
   } else {
+    // Empty transform-only entity: no helper axes (they clutter the scene
+    // with green/red/blue spikes and are not selectable geometry).
     obj = new THREE.Object3D();
-    const helper = new THREE.AxesHelper(0.4);
-    obj.add(helper);
   }
   obj.userData.entityId = entity.id;
   return obj;
@@ -306,8 +308,10 @@ function drawOverlay() {
     if (overlayPushTimer) return;
     overlayPushTimer = setTimeout(() => {
       overlayPushTimer = null;
-      // Play mode: no selection frame / gizmo over the running game.
-      const shape = live.playing ? { lines: [], hits: [] } : (buildOverlayShape() || { lines: [], hits: [] });
+      // Detected DOM UI takes priority over the 3D selection/gizmo.
+      const shape = state.uiSelected && liveUI.desc
+        ? { lines: [], hits: [], uiRect: liveUI.desc.rect, uiLabel: uiDescLabel(liveUI.desc) }
+        : (live.playing ? { lines: [], hits: [] } : (buildOverlayShape() || { lines: [], hits: [] }));
       const fp = JSON.stringify(shape);
       if (fp === overlayLastShape) return;
       overlayLastShape = fp;
@@ -449,8 +453,88 @@ function askText(title, value = '') {
 // Keep both selection boxes in sync (main viewport vs live overlay).
 function setSelBoxVisible(v) { selBox.visible = v; selBoxOverlay.visible = v; }
 
+function uiDescLabel(d) {
+  if (!d) return '';
+  const tag = d.tag || 'el';
+  const name = d.id ? '#' + d.id : (d.text ? ' ' + d.text.slice(0, 28) : (d.cls ? '.' + d.cls.split(/\s+/)[0] : ''));
+  return tag + name;
+}
+
+function toHexColor(c) {
+  const m = String(c || '').match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
+  if (m) return '#' + [m[1], m[2], m[3]].map((n) => Number(n).toString(16).padStart(2, '0')).join('');
+  return /^#[0-9a-fA-F]{6}$/.test(String(c || '')) ? c : '#000000';
+}
+
+function uiInspectorFields(d) {
+  if (!d) return [];
+  const f = [
+    { key: d.isInput ? 'value' : 'text', label: d.isInput ? '值' : '文本', type: 'text', value: d.text },
+    { key: 'color', label: '文字颜色', type: 'color', value: toHexColor(d.color) },
+    { key: 'backgroundColor', label: '背景颜色', type: 'color', value: toHexColor(d.backgroundColor) },
+    { key: 'fontSize', label: '字号 (px)', type: 'number', value: d.fontSize },
+    { key: 'opacity', label: '不透明度', type: 'number', value: d.opacity },
+    { key: 'display', label: '显示', type: 'select', value: d.display, options: [...new Set(['block', 'flex', 'inline', 'inline-block', 'grid', 'none', d.display])] },
+    { key: 'left', label: '左 (px)', type: 'number', value: d.rect[0] },
+    { key: 'top', label: '上 (px)', type: 'number', value: d.rect[1] },
+    { key: 'width', label: '宽 (px)', type: 'number', value: d.rect[2] },
+    { key: 'height', label: '高 (px)', type: 'number', value: d.rect[3] }
+  ];
+  if (d.isInput) f.push({ key: 'checked', label: '选中', type: 'bool', value: d.checked });
+  return f;
+}
+
+async function applyUIEdit(uid, key, value) {
+  const d = await liveExec('uiSet', uid, { [key]: value });
+  if (!d) return null;
+  liveUI.desc = d;
+  const item = liveUI.list.find((x) => x.uid === uid);
+  if (item) Object.assign(item, d);
+  overlayLastShape = '';
+  drawOverlay();
+  renderTree();
+  broadcastAllPanels();
+  return d;
+}
+
+async function selectUI(uid, desc) {
+  const d = desc || await liveExec('uiInfo', uid);
+  if (!d) { clearUISelection(); return; }
+  state.uiSelected = d.uid;
+  state.selected = null;
+  liveUI.desc = d;
+  const item = liveUI.list.find((x) => x.uid === d.uid);
+  if (item) Object.assign(item, d);
+  const hud = document.getElementById('hud-sel');
+  if (hud) hud.textContent = `UI ${uiDescLabel(d)}`;
+  setSelBoxVisible(false);
+  placeLiveGizmo(null);
+  overlayLastShape = '';
+  renderInspector(); renderTree(); broadcastAllPanels();
+}
+
+function clearUISelection() {
+  state.uiSelected = null;
+  liveUI.desc = null;
+  overlayLastShape = '';
+  drawOverlay();
+}
+
+async function syncLiveUI() {
+  if (!live.mounted) { liveUI.list = []; liveUI.desc = null; renderTree(); return; }
+  liveUI.list = (await liveExec('listUI')) || [];
+  if (state.uiSelected && !liveUI.list.some((x) => x.uid === state.uiSelected)) {
+    const d = await liveExec('uiInfo', state.uiSelected);
+    if (d) liveUI.list.push(d); else clearUISelection();
+  }
+  renderTree();
+}
+
 function select(id) {
   state.selected = id;
+  state.uiSelected = null;
+  liveUI.desc = null;
+  overlayLastShape = '';
   const hud = document.getElementById('hud-sel');
   if (id && doc.entities.has(id)) {
     const e = doc.entities.get(id);
@@ -494,31 +578,35 @@ function select(id) {
 // so it stays in the main hierarchy as usual.
 function is2DGame() { return live.config?.mode === '2d'; }
 
+// UI editing detects the running page's HTML / code-rendered UI elements.
+// It never creates fake UI entities in scene.loomweave.json.
 function renderUiTree() {
   const box = document.getElementById('ui-tree');
   if (!box) return;
   box.innerHTML = '';
-  const ids = is2DGame() ? [] : doc.root.ui;
-  if (!ids.length) {
+  if (!live.mounted || is2DGame()) {
     const empty = document.createElement('div');
     empty.className = 'tree-empty';
-    empty.textContent = is2DGame() ? '2D 项目：UI 在本场景层级中' : '暂无 UI 元素（点 + UI 添加）';
+    empty.textContent = is2DGame() ? '2D 项目：UI 在本场景层级中' : '点「播放」或「暂停」后探测 HTML / 代码渲染的 UI';
     box.appendChild(empty);
     return;
   }
-  const mk = (id, depth) => {
-    const e = doc.entities.get(id);
-    if (!e) return;
+  if (!liveUI.list.length) {
+    const empty = document.createElement('div');
+    empty.className = 'tree-empty';
+    empty.textContent = '未探测到 UI 元素，可点「刷新探测」';
+    box.appendChild(empty);
+    return;
+  }
+  for (const d of liveUI.list) {
     const div = document.createElement('div');
-    div.className = 'tree-item' + (e.id === state.selected ? ' selected' : '') + (e.pending ? ' pending-node' : '') + (depth > 0 ? ' child' : '');
-    div.dataset.act = 'select'; div.dataset.id = e.id;
-    div.textContent = e.name;
-    div.title = `${e.name} (UI 层)`;
-    div.addEventListener('click', () => select(e.id));
+    div.className = 'tree-item' + (state.uiSelected === d.uid ? ' selected' : '');
+    div.dataset.act = 'select'; div.dataset.id = 'ui:' + d.uid;
+    div.textContent = uiDescLabel(d);
+    div.title = `${d.tag}${d.id ? '#' + d.id : ''}${d.cls ? '.' + d.cls.split(/\s+/).join('.') : ''}${d.text ? ' - ' + d.text : ''}`;
+    div.addEventListener('click', () => selectUI(d.uid));
     box.appendChild(div);
-    for (const cid of e.children) if (doc.entities.has(cid)) mk(cid, depth + 1);
-  };
-  for (const id of ids) mk(id, 0);
+  }
 }
 
 function applyUiPanelVisibility() {
@@ -678,6 +766,63 @@ function renderCodeLinks(parent) {
 function renderInspector() {
   const body = document.getElementById('insp-body');
   body.innerHTML = '';
+  if (state.uiSelected && liveUI.desc) {
+    const d = liveUI.desc;
+    const title = document.createElement('div');
+    title.className = 'insp-title';
+    title.innerHTML = `<span class="insp-id">UI ${escapeHtml(uiDescLabel(d))}</span>`;
+    body.appendChild(title);
+    const note = document.createElement('p');
+    note.className = 'empty';
+    note.style.padding = '2px 0 8px';
+    note.textContent = '来自运行页面真实 DOM，修改实时生效';
+    body.appendChild(note);
+    const g = document.createElement('details');
+    g.className = 'insp-group'; g.open = true;
+    g.innerHTML = '<summary>UI 属性</summary>';
+    const fields = document.createElement('div');
+    fields.className = 'fields';
+    for (const f of uiInspectorFields(d)) {
+      const row = document.createElement('div');
+      row.className = 'field';
+      const label = document.createElement('label');
+      label.textContent = f.label;
+      row.appendChild(label);
+      let input;
+      if (f.type === 'select') {
+        input = document.createElement('select');
+        for (const opt of f.options) {
+          const o = document.createElement('option');
+          o.value = opt; o.textContent = opt;
+          if (opt === f.value) o.selected = true;
+          input.appendChild(o);
+        }
+      } else if (f.type === 'bool') {
+        input = document.createElement('input');
+        input.type = 'checkbox'; input.checked = !!f.value;
+      } else if (f.type === 'color') {
+        input = document.createElement('input');
+        input.type = 'color'; input.value = f.value;
+      } else if (f.type === 'number') {
+        input = numberInput(f.value, (nv) => applyUIEdit(d.uid, f.key, nv));
+        input.dataset.liveNumber = '1';
+      } else {
+        input = document.createElement('input');
+        input.type = 'text'; input.value = f.value == null ? '' : f.value;
+      }
+      if (!input.dataset.liveNumber) {
+        input.addEventListener('change', () => {
+          const v = input.type === 'checkbox' ? input.checked : input.type === 'number' ? Number(input.value) : input.value;
+          applyUIEdit(d.uid, f.key, v);
+        });
+      }
+      row.appendChild(input);
+      fields.appendChild(row);
+    }
+    g.appendChild(fields);
+    body.appendChild(g);
+    return;
+  }
   const id = state.selected;
   if (!id || !doc.entities.has(id)) {
     body.innerHTML = '<p class="empty">选中一个节点以编辑属性</p>';
@@ -1852,6 +1997,9 @@ function headHtml(el) {
 }
 
 function inspectorPayload() {
+  if (state.uiSelected && liveUI.desc) {
+    return { type: 'inspector', ui: { uid: liveUI.desc.uid, label: uiDescLabel(liveUI.desc) }, fields: uiInspectorFields(liveUI.desc) };
+  }
   const id = state.selected;
   const e = id && doc.entities.get(id);
   if (!e) return { type: 'inspector', entity: null };
@@ -1888,6 +2036,7 @@ function onPanelAction(from, msg) {
   if (msg.type === 'dock-request') { dockBack(from); return; }
   if (msg.type === 'action') { applyPanelAction(from, msg); return; }
   if (msg.type === 'field') { applyPanelField(msg); return; }
+  if (msg.type === 'uifield') { applyUIEdit(msg.uid, msg.key, msg.value); return; }
 }
 
 // Dock hot-zone highlight while a torn-out panel hovers over its home. The
@@ -1901,7 +2050,11 @@ function dockHighlight(id, on) {
 
 function applyPanelAction(from, msg) {
   const { act, id, arg } = msg;
-  if (act === 'select') { select(id); broadcastAllPanels(); return; }
+  if (act === 'select') {
+    if (String(id || '').startsWith('ui:')) selectUI(String(id).slice(3));
+    else select(id);
+    broadcastAllPanels(); return;
+  }
   if (act === 'addComponent') { try { doc.addComponent(id, arg); renderInspector(); rebuildViews(); broadcastAllPanels(); } catch (err) { log(err.message, 'err'); } return; }
   if (act === 'removeComponent') { doc.removeComponent(id, arg); renderInspector(); rebuildViews(); broadcastAllPanels(); return; }
   if (act === 'openFile') { openFile(arg); return; }
@@ -2175,7 +2328,11 @@ const live = {
   mounted: false,
   error: null,
   devUrl: null,
-  playing: false       // project is in play mode: it owns the pointer, the editor's pick/gizmo/orbit are suspended
+  playing: false,      // project is in play mode: it owns the pointer, the editor's pick/gizmo/orbit are suspended
+  paused: false,       // frozen game loop: DOM UI is selectable and editable
+  playStarting: false,
+  previewStarting: false,
+  caps: null
 };
 
 async function refreshProject() {
@@ -2327,6 +2484,7 @@ async function onPreviewMessage(type, detail) {
       await syncLiveCamera();
       seedOrbitFromCamera();
       await syncLiveIntoDoc();
+      await syncLiveUI();
     } catch (err) {
       live.error = String(err && err.stack || err);
       log(`连接项目失败: ${live.error}`, 'err');
@@ -2585,15 +2743,18 @@ let overlayDragging = null;
 async function onLiveInput(d) {
   if (!live.mounted) return;
   // Play mode: the project owns the pointer (pointer lock, its own HUD).
-  // Everything the editor would do with this event is suspended.
-  if (live.playing) return;
+  // Paused freezes the game loop and gives the pointer back to the editor for
+  // UI selection and inspection.
+  if (live.playing && !live.paused) return;
   const nx = ((d.x / Math.max(1, d.w)) * 2) - 1;
   const ny = -((d.y / Math.max(1, d.h)) * 2) + 1;
   if (d.type === 'pointerdown') {
     // Blender navigation: middle drag = orbit, Shift+middle = pan, wheel = zoom.
-    // Left click = select / drag the gizmo.
+    // Left click = select detected UI, then 3D object / gizmo.
     if (d.button === 1) { overlayDragging = { kind: d.shift ? 'pan' : 'orbit', x: d.x, y: d.y }; return; }
     if (d.button !== 0) return;
+    const ui = await liveExec('uiPick', d.x, d.y);
+    if (ui) { await selectUI(ui.uid, ui); return; }
     await syncLiveCamera();
     const axis = pickGizmo(nx, ny);
     if (axis && state.selected) { overlayDragging = { kind: 'object' }; beginLiveDrag(state.selected, nx, ny, axis); return; }
@@ -2671,16 +2832,40 @@ function initProjectHome() {
       if (caps?.play) await liveExec('setRunning', true);
       live.playStarting = false;
       live.playing = true;
+      live.paused = false;
+      await liveExec('setFrozen', false);
       select(null);
+      await syncLiveUI();
       renderPlayButton();
       overlayLastShape = '';
-      setPreviewStatus('播放中 - 点停止回到场景编辑', 'on');
+      setPreviewStatus('播放中 - 点停止回到场景编辑；点暂停可冻结并编辑 UI', 'on');
       log(`播放：已运行项目源文件 (${live.config?.entry || 'entry'})，游戏接管输入`, 'ok');
     } catch (err) {
       log(`播放失败: ${err && err.stack || err}`, 'err');
       fail('播放失败: ' + (err?.message || err));
     }
   };
+  // Pause / freeze: keep the BrowserView and its DOM alive, stop rAF/interval
+  // game logic, and let the user pick real HTML/code-rendered UI elements.
+  document.getElementById('btn-pause').onclick = async () => {
+    if (!live.mounted) return toast('先点播放运行项目');
+    live.paused = !live.paused;
+    await liveExec('setFrozen', live.paused);
+    if (live.paused) {
+      setPreviewStatus('已暂停 - 点选 UI 可在检查器调参', 'on');
+      log('已暂停：游戏逻辑冻结，可直接点选 UI 调参', 'ok');
+      await syncLiveUI();
+      select(null);
+    } else {
+      setPreviewStatus('播放中 - 点停止回到场景编辑', 'on');
+      log('已继续：恢复游戏逻辑', 'ok');
+      clearUISelection();
+    }
+    renderPlayButton();
+    overlayLastShape = '';
+    drawOverlay();
+  };
+  document.getElementById('btn-ui-rescan').onclick = () => syncLiveUI();
   // Scene open/close: the embedded browser shows (or hides) the project's
   // real scene inside the editor. This is NOT a run toggle; game logic is
   // controlled by the play button and stays idle while the scene is open.
@@ -2726,6 +2911,11 @@ function renderPlayButton() {
   b.innerHTML = on ? '&#9632; 停止' : '&#9654; 播放';
   b.title = on ? '停止：关闭游戏，回到场景编辑' : '播放：保存场景并运行项目源文件；编辑时不启动游戏';
   b.classList.toggle('hidden', !fileState.dir);
+  const p = document.getElementById('btn-pause');
+  p.classList.toggle('hidden', !fileState.dir || !live.mounted);
+  p.classList.toggle('paused', !!live.paused);
+  p.innerHTML = live.paused ? '&#9654; 继续' : '&#10074;&#10074; 暂停';
+  p.title = live.paused ? '继续：恢复游戏逻辑' : '暂停：冻结游戏逻辑，可直接点选 HTML/代码渲染的 UI 并在检查器调参';
 }
 async function endPlay(reason) {
   // Stopping Play closes the BrowserView completely: the editor's own
@@ -2749,7 +2939,9 @@ function renderSceneButton() {
 // editing: back to the editor's own WebGL viewport, no game JS running.
 async function stopGame() {
   live.playing = false;
+  live.paused = false;
   live.playStarting = false;
+  liveUI.list = []; liveUI.desc = null; state.uiSelected = null;
   await lw().previewClose();
   live.mounted = false; live.previewStarting = false; live.devUrl = null; live.handle = null; liveCam = null;
   applyingRemote = true;
@@ -2767,6 +2959,7 @@ async function stopGame() {
 async function stopPreview({ silent = false } = {}) {
   await stopGame();
   document.getElementById('btn-play').classList.add('hidden');
+  document.getElementById('btn-pause').classList.add('hidden');
   live.activeScene = null;
   renderProjectHome();
   if (!silent) log('已关闭场景', '');
@@ -3045,8 +3238,8 @@ document.querySelectorAll('#mode-seg button').forEach((b) => {
   b.addEventListener('click', () => {
     state.mode = b.dataset.mode;
     document.querySelectorAll('#mode-seg button').forEach((x) => x.classList.toggle('active', x === b));
-    grid.visible = axes.visible = state.mode === 'edit' && !!state.selected;
-    if (state.mode === 'preview') { grid.visible = false; axes.visible = false; selBox.visible = false; selBoxOverlay.visible = false; liveGizmo.visible = false; }
+    grid.visible = state.mode === 'edit' && !!state.selected;
+    if (state.mode === 'preview') { grid.visible = false; selBox.visible = false; selBoxOverlay.visible = false; liveGizmo.visible = false; }
     else select(state.selected);
   });
 });
@@ -3057,7 +3250,6 @@ document.querySelectorAll('#vp-seg button').forEach((b) => {
     document.querySelectorAll('#vp-seg button').forEach((x) => x.classList.toggle('active', x === b));
     camera = state.vp === '2d' ? ortho : persp;
     grid.visible = state.vp === '3d';
-    axes.visible = state.vp === '3d' && state.mode === 'edit';
   });
 });
 
@@ -3429,7 +3621,8 @@ window.__lwGraph = {
   codeGraph: () => codeGraph,
   focusNode: focusCodeGraphNode, jumpLine: jumpToCodeLine, setMode: setGraphMode,
   // test hooks
-  openFile, setView, openScene, stopGame, select, live: () => live, events: () => previewEvents,
+  openFile, setView, openScene, stopGame, select, selectUI, syncLiveUI, live: () => live, events: () => previewEvents,
+  liveUI: () => liveUI, exec: liveExec,
   state: () => ({ view: state.view, mode: graphMode, activeTab }),
   drill: drillIntoFunction, back: backToFunctions,
   refresh: loadCodeGraph, edit: applyCodeGraphEdit,
@@ -3468,16 +3661,7 @@ document.getElementById('btn-export').onclick = async () => {
 };
 
 document.getElementById('layer-world').onchange = (e) => { state.layerVisible.world = e.target.checked; rebuildViews(); };
-// UI is edited in its own window/panel, never in the 3D scene.
-document.getElementById('btn-ui-add').onclick = () => {
-  if (is2DGame()) return toast('2D 项目请在其场景层级里添加 UI');
-  doc.beginAction('addUi');
-  const e = doc.addEntity({ name: 'UI 元素', layer: 'ui' });
-  doc.addComponent(e.id, 'Image', {});
-  doc.endAction();
-  select(e.id);
-  log('已添加 UI 元素（独立编辑窗）', 'ok');
-};
+// UI editing is detection-driven: never add placeholder UI entities.
 document.getElementById('btn-ui-window').onclick = () => {
   if (isTorn('ui')) dockBack('ui'); else tearOut('ui');
 };

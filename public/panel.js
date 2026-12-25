@@ -44,6 +44,12 @@ function start() {
     lw.panelSend('main', { type: 'action', act: 'click', arg: b.id });
   });
   el?.addEventListener('change', (e) => {
+    const u = e.target.closest('[data-uifield]');
+    if (u) {
+      const v = u.type === 'checkbox' ? u.checked : u.type === 'number' ? Number(u.value) : u.value;
+      lw.panelSend('main', { type: 'uifield', uid: u.dataset.uid, key: u.dataset.uifield, value: v });
+      return;
+    }
     const t = e.target.closest('[data-field]');
     // vec3 inputs are handled by the capture-phase listener below (needs index).
     if (!t || t.dataset.idx != null) return;
@@ -102,6 +108,19 @@ function askText(title, value, done) {
 let lastInspector = null;
 function renderInspector(el, msg) {
   lastInspector = msg;
+  if (msg.ui) {
+    const rows = msg.fields.map((f) => {
+      const attrs = `data-uifield="${esc(f.key)}" data-uid="${esc(msg.ui.uid)}"`;
+      const label = `<label>${esc(f.label)}</label>`;
+      if (f.type === 'bool') return `<div class="field">${label}<input type="checkbox" ${f.value ? 'checked' : ''} ${attrs}></div>`;
+      if (f.type === 'color') return `<div class="field">${label}<input type="color" value="${esc(f.value)}" ${attrs}></div>`;
+      if (f.type === 'number') return `<div class="field">${label}<input type="number" step="0.1" value="${esc(f.value)}" ${attrs}></div>`;
+      if (f.type === 'select') return `<div class="field">${label}<select ${attrs}>${f.options.map((o) => `<option value="${esc(o)}" ${o === f.value ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select></div>`;
+      return `<div class="field">${label}<input type="text" value="${esc(f.value)}" ${attrs}></div>`;
+    }).join('');
+    el.innerHTML = `<div class="panel-header"><span>检查器</span><span class="insp-id">UI ${esc(msg.ui.label)}</span></div><div id="insp-body" class="insp-body"><details class="insp-group" open><summary>UI 属性</summary><div class="fields">${rows}</div></details></div>`;
+    return;
+  }
   const sel = msg.entity;
   if (!sel) { el.innerHTML = '<div class="panel-header"><span>检查器</span></div><div id="insp-body" class="insp-body"><p class="empty">选中一个节点以编辑属性</p></div>'; return; }
   if (el.dataset.renderedFor === sel.id && el.querySelector('form')) {

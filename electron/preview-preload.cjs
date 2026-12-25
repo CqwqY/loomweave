@@ -30,6 +30,85 @@ contextBridge.executeInMainWorld({
       try { return JSON.parse(JSON.stringify(v)); } catch { return String(v); }
     };
     const inferType = (v) => typeof v === 'number' ? 'number' : typeof v === 'boolean' ? 'bool' : (typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v)) ? 'color' : (v != null && typeof v === 'object') ? 'json' : 'text';
+
+    // ---- freeze (Pause) ---------------------------------------------------------
+    // Freeze the game loop without tearing down the page: rAF callbacks and
+    // interval ticks are queued while frozen, then released on resume. The DOM
+    // stays live so HTML / code-rendered UI can be inspected and edited.
+    const origRAF = window.requestAnimationFrame.bind(window);
+    const origCAF = window.cancelAnimationFrame.bind(window);
+    const origSetInterval = window.setInterval.bind(window);
+    let frozen = false;
+    let rafSeq = 1;
+    const frozenRaf = new Map();     // ourId -> callback while frozen
+    const activeRaf = new Map();     // ourId -> native rAF id while running
+    window.requestAnimationFrame = (cb) => {
+      const id = rafSeq++;
+      if (frozen) { frozenRaf.set(id, cb); return id; }
+      activeRaf.set(id, origRAF((t) => { activeRaf.delete(id); if (typeof cb === 'function') cb(t); }));
+      return id;
+    };
+    window.cancelAnimationFrame = (id) => {
+      frozenRaf.delete(id);
+      if (activeRaf.has(id)) { origCAF(activeRaf.get(id)); activeRaf.delete(id); }
+    };
+    window.setInterval = (fn, delay, ...rest) => origSetInterval(() => { if (!frozen && typeof fn === 'function') fn(...rest); }, delay);
+
+    // ---- UI detection -----------------------------------------------------------
+    const uiMap = new WeakMap();
+    const uiById = new Map();
+    let uiSeq = 0;
+    const UI_SKIP = new Set(['HTML', 'HEAD', 'BODY', 'SCRIPT', 'STYLE', 'LINK', 'META', 'TITLE', 'CANVAS', 'SVG', 'PATH', 'BR', 'HR']);
+    const UI_INTERACTIVE = new Set(['BUTTON', 'INPUT', 'TEXTAREA', 'SELECT', 'OPTION', 'A', 'LABEL']);
+    function uiCandidate(el) {
+      if (!el || el.nodeType !== 1 || UI_SKIP.has(el.tagName)) return false;
+      if (el.id === 'lw-overlay' || el.id === 'loomweave-scene') return false;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) return false;
+      // Skip full-window backdrop containers; they are layout, not UI widgets.
+      if (r.width * r.height > innerWidth * innerHeight * 0.8) return false;
+      const ownText = [...el.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim().length > 0);
+      if (UI_INTERACTIVE.has(el.tagName) || ownText) return true;
+      if (el.id || (el.className && typeof el.className === 'string' && el.className.trim())) return true;
+      if (cs.backgroundColor !== 'rgba(0, 0, 0, 0)' && cs.backgroundColor !== 'transparent') return true;
+      return /^(H[1-6]|P|LI|SPAN|DIV|SECTION|ASIDE|HEADER|FOOTER|NAV|IMG)$/.test(el.tagName) && (cs.borderWidth !== '0px' || cs.pointerEvents === 'auto');
+    }
+    function uiLabel(el) {
+      if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') return String(el.value || el.placeholder || '');
+      return String(el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+    }
+    function uiDesc(el) {
+      if (!el) return null;
+      let uid = uiMap.get(el);
+      if (!uid) { uid = 'ui_' + (++uiSeq); uiMap.set(el, uid); }
+      uiById.set(uid, el);
+      const r = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      return {
+        uid, tag: el.tagName.toLowerCase(), id: el.id || '', cls: typeof el.className === 'string' ? el.className.trim() : '',
+        text: uiLabel(el), rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
+        color: cs.color, backgroundColor: cs.backgroundColor, fontSize: Math.round(parseFloat(cs.fontSize) || 14),
+        fontWeight: cs.fontWeight, opacity: Number(cs.opacity), display: cs.display,
+        checked: el.checked === true, isInput: UI_INTERACTIVE.has(el.tagName) && 'value' in el
+      };
+    }
+    function uiSetStyle(el, key, v) {
+      if (key === 'text') {
+        if (UI_INTERACTIVE.has(el.tagName) && 'value' in el) el.value = String(v ?? '');
+        else el.textContent = String(v ?? '');
+      } else if (key === 'value') {
+        if ('value' in el) el.value = String(v ?? '');
+      } else if (key === 'checked') {
+        if ('checked' in el) el.checked = !!v;
+      } else if (['left', 'top', 'width', 'height', 'fontSize'].includes(key)) {
+        if ((key === 'left' || key === 'top' || key === 'width' || key === 'height') && getComputedStyle(el).position === 'static') el.style.position = 'absolute';
+        el.style[key] = typeof v === 'number' ? v + 'px' : String(v);
+      } else if (['color', 'backgroundColor', 'fontWeight', 'opacity', 'display', 'visibility', 'borderColor'].includes(key)) {
+        el.style[key] = String(v);
+      }
+    }
     const desc = (h) => ({
       mode: h.mode || (h.scene ? '3d' : h.canvas ? '2d' : 'unknown'),
       hasScene: !!h.scene, hasCamera: !!h.camera, hasRenderer: !!h.renderer,
@@ -65,6 +144,70 @@ contextBridge.executeInMainWorld({
         const h = window.__lw;
         if (!h || typeof h.setRunning !== 'function') return null;
         try { return h.setRunning(!!on); } catch { return null; }
+      },
+      // Pause / freeze: stop rAF + interval ticks while keeping the DOM alive
+      // for UI detection and inspector edits.
+      setFrozen: (on) => {
+        const next = !!on;
+        if (next === frozen) return frozen;
+        frozen = next;
+        if (frozen) {
+          try { document.exitPointerLock?.(); } catch { /* no lock */ }
+        } else {
+          const queued = [...frozenRaf.entries()];
+          frozenRaf.clear();
+          for (const [id, cb] of queued) {
+            activeRaf.set(id, origRAF((t) => { activeRaf.delete(id); if (typeof cb === 'function') cb(t); }));
+          }
+        }
+        return frozen;
+      },
+      isFrozen: () => frozen,
+      // Detect HTML / code-rendered UI in the running page (no manual add).
+      listUI: () => {
+        try {
+          for (const [uid, el] of uiById) if (!el.isConnected) uiById.delete(uid);
+          const out = [];
+          for (const el of document.querySelectorAll('*')) {
+            if (!uiCandidate(el)) continue;
+            const d = uiDesc(el);
+            if (d) out.push(d);
+            if (out.length >= 200) break;
+          }
+          return out;
+        } catch { return []; }
+      },
+      uiPick: (x, y) => {
+        try {
+          let el = document.elementFromPoint(x, y);
+          while (el && !uiCandidate(el)) el = el.parentElement;
+          if (el) return uiDesc(el);
+          // HUD overlays often use pointer-events:none, so elementFromPoint
+          // sees the WebGL canvas behind them. Fall back to the smallest
+          // detected UI rect that contains the point.
+          let best = null, bestArea = Infinity;
+          for (const cand of uiById.values()) {
+            if (!cand.isConnected || !uiCandidate(cand)) continue;
+            const r = cand.getBoundingClientRect();
+            if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
+              const area = r.width * r.height;
+              if (area < bestArea) { bestArea = area; best = cand; }
+            }
+          }
+          return uiDesc(best);
+        } catch { return null; }
+      },
+      uiInfo: (uid) => {
+        const el = uiById.get(String(uid || ''));
+        return uiDesc(el && el.isConnected ? el : null);
+      },
+      uiSet: (uid, patch) => {
+        const el = uiById.get(String(uid || ''));
+        if (!el || !el.isConnected || !patch || typeof patch !== 'object') return null;
+        try {
+          for (const [k, v] of Object.entries(patch)) uiSetStyle(el, k, v);
+          return uiDesc(el);
+        } catch { return null; }
       },
       isPlaying: () => {
         const h = window.__lw;
@@ -306,6 +449,24 @@ contextBridge.executeInMainWorld({
             ctx.fillStyle = h.color || '#e8b04a';
             ctx.beginPath(); ctx.arc(h.x, h.y, h.r || 3, 0, Math.PI * 2); ctx.fill();
           }
+          if (shape && shape.uiRect) {
+            const [x, y, w, h] = shape.uiRect;
+            ctx.save();
+            ctx.strokeStyle = '#e8b04a';
+            ctx.lineWidth = 2;
+            ctx.setLineDash([6, 3]);
+            ctx.strokeRect(x - 2, y - 2, w + 4, h + 4);
+            ctx.setLineDash([]);
+            if (shape.uiLabel) {
+              ctx.font = '11px "Microsoft YaHei", sans-serif';
+              const tw = Math.min(ctx.measureText(shape.uiLabel).width + 10, 260);
+              ctx.fillStyle = '#e8b04a';
+              ctx.fillRect(x - 2, Math.max(0, y - 20), tw, 18);
+              ctx.fillStyle = '#141414';
+              ctx.fillText(shape.uiLabel, x + 3, Math.max(13, y - 7));
+            }
+            ctx.restore();
+          }
           return true;
         } catch (e) { return 'ERR ' + (e && e.message); }
       },
@@ -364,4 +525,15 @@ for (const t of RELAY) {
     if (t === 'wheel') { d.deltaY = e.deltaY; d.deltaX = e.deltaX; }
     post('input', d);
   }, { capture: true, passive: t !== 'wheel' && t !== 'contextmenu' });
+}
+// While frozen, swallow game input so clicking a UI element does not trigger
+// gameplay. Registered after the relay above so the editor still receives the
+// normalised pointer event for UI selection.
+for (const t of ['pointerdown', 'pointerup', 'click', 'keydown', 'keyup']) {
+  window.addEventListener(t, (e) => {
+    if (!window.__loomweave?.isFrozen?.()) return;
+    // Keep inspector/bridge events working; only block page gameplay input.
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, { capture: true });
 }

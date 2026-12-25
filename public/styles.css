@@ -151,6 +151,7 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .tabbar-tools button.run { background: var(--accent2); border-color: var(--accent2); color: #0a0a0a; font-weight: 600; }
 .tabbar-tools button.run:hover { background: #ffffff; color: #0a0a0a; }
 .tabbar-tools button.running { border-color: var(--ok); color: var(--ok); background: transparent; }
+.tabbar-tools button.paused { border-color: var(--accent); color: var(--accent); background: transparent; }
 .tabbar-tools button.hidden { display: none; }
 .tabbar-tools button.scene.open { border-color: var(--accent); color: var(--accent); }
 
