@@ -32,16 +32,52 @@ contextBridge.executeInMainWorld({
     const inferType = (v) => typeof v === 'number' ? 'number' : typeof v === 'boolean' ? 'bool' : (typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v)) ? 'color' : (v != null && typeof v === 'object') ? 'json' : 'text';
 
     // ---- freeze (Pause) ---------------------------------------------------------
-    // Freeze the game loop without tearing down the page: rAF callbacks and
-    // interval ticks are queued while frozen, then released on resume. The DOM
-    // stays live so HTML / code-rendered UI can be inspected and edited.
+    // Freeze the game WITHOUT tearing down the page. Everything that can drive
+    // game logic while paused is gated here, in the page's MAIN world (an
+    // isolated-world listener cannot stop the page's own listeners):
+    //   - rAF callbacks are queued, timers (setTimeout/setInterval/rIC) are
+    //     parked, WAAPI/CSS animations pause, media/audio suspend
+    //   - ALL input events (pointer/mouse/keyboard/touch/wheel/click/...) are
+    //     swallowed at window capture before the page sees them; pointer/wheel
+    //     copies are relayed to the editor over postMessage so UI picking in
+    //     the paused preview still works
+    //   - pointer-lock release caused by freezing is hidden from the page;
+    //     unfreezing re-locks the same element so the game resumes in place
     const origRAF = window.requestAnimationFrame.bind(window);
     const origCAF = window.cancelAnimationFrame.bind(window);
     const origSetInterval = window.setInterval.bind(window);
+    const origSetTimeout = window.setTimeout.bind(window);
+    const origClearTimeout = window.clearTimeout.bind(window);
+    const origRIC = typeof window.requestIdleCallback === 'function' ? window.requestIdleCallback.bind(window) : null;
+    const origCIC = typeof window.cancelIdleCallback === 'function' ? window.cancelIdleCallback.bind(window) : null;
     let frozen = false;
     let rafSeq = 1;
+    let timerSeq = 1;
+    let idleSeq = 1;
     const frozenRaf = new Map();     // ourId -> callback while frozen
     const activeRaf = new Map();     // ourId -> native rAF id while running
+    const frozenTimers = new Map();  // ourId -> { fn, args, delay } parked while frozen
+    const activeTimers = new Map();  // ourId -> native timeout id while running
+    const frozenIdle = new Map();    // ourId -> { cb, opts }
+    const activeIdle = new Map();    // ourId -> native idle id
+    const pausedAnims = [];          // WAAPI animations paused by freeze
+    const pausedMedia = [];          // playing <audio>/<video> paused by freeze
+    const pausedAudioCtx = new Set();
+    const audioCtxs = new Set();     // every AudioContext the page created
+    let lockTarget = null;           // element that held pointer lock at freeze
+    // Track WebAudio contexts so freeze can suspend them.
+    for (const key of ['AudioContext', 'webkitAudioContext']) {
+      const Orig = window[key];
+      if (typeof Orig !== 'function') continue;
+      const Wrapped = function (...args) {
+        const ctx = new Orig(...args);
+        try { audioCtxs.add(ctx); } catch { /* ignore */ }
+        return ctx;
+      };
+      Wrapped.prototype = Orig.prototype;
+      try { Object.setPrototypeOf(Wrapped, Orig); } catch { /* ignore */ }
+      try { window[key] = Wrapped; } catch { /* ignore */ }
+    }
     window.requestAnimationFrame = (cb) => {
       const id = rafSeq++;
       if (frozen) { frozenRaf.set(id, cb); return id; }
@@ -53,6 +89,58 @@ contextBridge.executeInMainWorld({
       if (activeRaf.has(id)) { origCAF(activeRaf.get(id)); activeRaf.delete(id); }
     };
     window.setInterval = (fn, delay, ...rest) => origSetInterval(() => { if (!frozen && typeof fn === 'function') fn(...rest); }, delay);
+    window.setTimeout = (fn, delay, ...args) => {
+      const id = timerSeq++;
+      if (frozen) { frozenTimers.set(id, { fn, args, delay: Math.max(0, Number(delay) || 0) }); return id; }
+      const nid = origSetTimeout(() => {
+        activeTimers.delete(id);
+        if (typeof fn === 'function') { try { fn(...args); } catch (e) { origSetTimeout(() => { throw e; }, 0); } }
+      }, delay);
+      activeTimers.set(id, nid);
+      return id;
+    };
+    window.clearTimeout = (id) => {
+      if (frozenTimers.delete(id)) return;
+      const nid = activeTimers.get(id);
+      if (nid !== undefined) { activeTimers.delete(id); origClearTimeout(nid); }
+      else origClearTimeout(id);
+    };
+    if (origRIC) {
+      window.requestIdleCallback = (cb, opts) => {
+        const id = idleSeq++;
+        if (frozen) { frozenIdle.set(id, { cb, opts }); return id; }
+        const nid = origRIC((d) => { activeIdle.delete(id); if (typeof cb === 'function') cb(d); }, opts);
+        activeIdle.set(id, nid);
+        return id;
+      };
+      window.cancelIdleCallback = (id) => {
+        if (frozenIdle.delete(id)) return;
+        const nid = activeIdle.get(id);
+        if (nid !== undefined) { activeIdle.delete(id); origCIC(nid); }
+        else if (origCIC) origCIC(id);
+      };
+    }
+
+    // Main-world input guard: stops the page from seeing any input while
+    // frozen, and forwards pointer/wheel to the editor for paused UI picking.
+    const RELAY_EVENTS = new Set(['pointerdown', 'pointermove', 'pointerup', 'wheel', 'contextmenu']);
+    const PREVENT_EVENTS = new Set(['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'mousedown', 'mouseup', 'mousemove', 'click', 'dblclick', 'contextmenu', 'wheel', 'touchstart', 'touchmove', 'touchend', 'touchcancel', 'keydown', 'keyup', 'keypress', 'beforeinput', 'input', 'paste', 'cut', 'drop', 'dragstart', 'drag']);
+    const GUARD_EVENTS = ['pointerdown', 'pointerup', 'pointermove', 'pointercancel', 'pointerrawupdate', 'mousedown', 'mouseup', 'mousemove', 'click', 'dblclick', 'auxclick', 'contextmenu', 'wheel', 'touchstart', 'touchmove', 'touchend', 'touchcancel', 'keydown', 'keyup', 'keypress', 'beforeinput', 'input', 'paste', 'cut', 'copy', 'drop', 'dragstart', 'drag', 'dragend', 'dragenter', 'dragover', 'dragleave', 'pointerlockchange', 'pointerlockerror'];
+    for (const t of GUARD_EVENTS) {
+      window.addEventListener(t, (e) => {
+        if (!frozen) return;
+        if (RELAY_EVENTS.has(t)) {
+          const d = {
+            type: t, button: e.button, buttons: e.buttons, shift: e.shiftKey, alt: e.altKey, ctrl: e.ctrlKey,
+            x: e.clientX, y: e.clientY, w: innerWidth, h: innerHeight, pointerId: e.pointerId
+          };
+          if (t === 'wheel') { d.deltaY = e.deltaY; d.deltaX = e.deltaX; }
+          try { window.postMessage({ __lwRelay: d }, '*'); } catch { /* no relay */ }
+        }
+        e.stopImmediatePropagation();
+        if (PREVENT_EVENTS.has(t) && e.cancelable) { try { e.preventDefault(); } catch { /* passive */ } }
+      }, { capture: true, passive: false });
+    }
 
     // ---- UI detection -----------------------------------------------------------
     const uiMap = new WeakMap();
@@ -145,19 +233,80 @@ contextBridge.executeInMainWorld({
         if (!h || typeof h.setRunning !== 'function') return null;
         try { return h.setRunning(!!on); } catch { return null; }
       },
-      // Pause / freeze: stop rAF + interval ticks while keeping the DOM alive
-      // for UI detection and inspector edits.
+      // Pause / freeze: stop every game-loop driver and input path while
+      // keeping the DOM alive for UI detection and inspector edits.
       setFrozen: (on) => {
         const next = !!on;
         if (next === frozen) return frozen;
         frozen = next;
+        try { window.postMessage({ __lwFrozen: frozen }, '*'); } catch { /* ignore */ }
         if (frozen) {
-          try { document.exitPointerLock?.(); } catch { /* no lock */ }
+          // Hide the pointer-lock release from the page: its pointerlockchange
+          // handler is swallowed by the guard, and unfreeze re-locks the same
+          // element so a running game resumes exactly where it stopped.
+          try {
+            lockTarget = document.pointerLockElement || null;
+            if (lockTarget) document.exitPointerLock?.();
+          } catch { /* no lock */ }
+          // Park CSS / WAAPI animations so HUD animations freeze too.
+          try {
+            for (const a of (document.getAnimations ? document.getAnimations() : [])) {
+              if (a.playState === 'running') { a.pause(); pausedAnims.push(a); }
+            }
+          } catch { /* ignore */ }
+          // Pause playing media and suspend WebAudio.
+          try {
+            for (const m of document.querySelectorAll('audio,video')) {
+              if (!m.paused && !m.ended) { m.pause(); pausedMedia.push(m); }
+            }
+          } catch { /* ignore */ }
+          try {
+            for (const c of audioCtxs) {
+              if (c.state === 'running') { c.suspend().catch(() => {}); pausedAudioCtx.add(c); }
+            }
+          } catch { /* ignore */ }
         } else {
+          // Release queued animation frames.
           const queued = [...frozenRaf.entries()];
           frozenRaf.clear();
           for (const [id, cb] of queued) {
             activeRaf.set(id, origRAF((t) => { activeRaf.delete(id); if (typeof cb === 'function') cb(t); }));
+          }
+          // Release parked timeouts with their original delay.
+          const timers = [...frozenTimers.entries()];
+          frozenTimers.clear();
+          for (const [id, tm] of timers) {
+            activeTimers.set(id, origSetTimeout(() => {
+              activeTimers.delete(id);
+              if (typeof tm.fn === 'function') {
+                try { tm.fn(...tm.args); } catch (e) { origSetTimeout(() => { throw e; }, 0); }
+              }
+            }, tm.delay));
+          }
+          // Release parked idle callbacks.
+          if (origRIC) {
+            const idles = [...frozenIdle.entries()];
+            frozenIdle.clear();
+            for (const [id, it] of idles) {
+              activeIdle.set(id, origRIC((d) => { activeIdle.delete(id); if (typeof it.cb === 'function') it.cb(d); }, it.opts));
+            }
+          }
+          for (const a of pausedAnims.splice(0)) { try { a.play(); } catch { /* ignore */ } }
+          for (const m of pausedMedia.splice(0)) { try { const p = m.play(); if (p && p.catch) p.catch(() => {}); } catch { /* ignore */ } }
+          for (const c of [...pausedAudioCtx]) { try { c.resume().catch(() => {}); } catch { /* ignore */ } }
+          pausedAudioCtx.clear();
+          // Re-acquire pointer lock on the element that held it. If the browser
+          // refuses, announce the real (unlocked) state so the page can react.
+          const t = lockTarget; lockTarget = null;
+          if (t && document.pointerLockElement !== t && typeof t.requestPointerLock === 'function') {
+            try {
+              const p = t.requestPointerLock();
+              if (p && typeof p.catch === 'function') {
+                p.catch(() => { try { document.dispatchEvent(new Event('pointerlockchange')); } catch { /* ignore */ } });
+              }
+            } catch {
+              try { document.dispatchEvent(new Event('pointerlockchange')); } catch { /* ignore */ }
+            }
           }
         }
         return frozen;
@@ -515,8 +664,20 @@ window.addEventListener('DOMContentLoaded', () => post('ready', { href: location
 // 'preview:exec'. The editor ignores the events it does not consume, so the
 // project still gets its own input (OrbitControls, clicks, etc.) untouched.
 const RELAY = ['pointerdown', 'pointermove', 'pointerup', 'wheel', 'contextmenu'];
+// While the page is frozen, its MAIN-world guard swallows input events (so
+// the game never sees them) and forwards normalized pointer/wheel data by
+// postMessage. The isolated relay below stays idle during freeze to avoid
+// duplicate events; this flag mirrors the main-world freeze state.
+let frozenMirror = false;
+window.addEventListener('message', (e) => {
+  const d = e.data;
+  if (!d || typeof d !== 'object') return;
+  if (typeof d.__lwFrozen === 'boolean') { frozenMirror = d.__lwFrozen; return; }
+  if (d.__lwRelay) post('input', d.__lwRelay);
+});
 for (const t of RELAY) {
   window.addEventListener(t, (e) => {
+    if (frozenMirror) return;
     if (t === 'contextmenu') { e.preventDefault(); }
     const d = {
       type: t, button: e.button, buttons: e.buttons, shift: e.shiftKey, alt: e.altKey, ctrl: e.ctrlKey,
@@ -525,15 +686,4 @@ for (const t of RELAY) {
     if (t === 'wheel') { d.deltaY = e.deltaY; d.deltaX = e.deltaX; }
     post('input', d);
   }, { capture: true, passive: t !== 'wheel' && t !== 'contextmenu' });
-}
-// While frozen, swallow game input so clicking a UI element does not trigger
-// gameplay. Registered after the relay above so the editor still receives the
-// normalised pointer event for UI selection.
-for (const t of ['pointerdown', 'pointerup', 'click', 'keydown', 'keyup']) {
-  window.addEventListener(t, (e) => {
-    if (!window.__loomweave?.isFrozen?.()) return;
-    // Keep inspector/bridge events working; only block page gameplay input.
-    e.preventDefault();
-    e.stopImmediatePropagation();
-  }, { capture: true });
 }

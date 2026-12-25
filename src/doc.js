@@ -594,8 +594,18 @@ export class SceneDocument {
   }
 
   serialize() {
-    const out = { entities: [], root: this.root };
+    // Runtime mirrors (entities tagged `live` or legacy `ent_live_*` rows) are
+    // recreated from the project on mount; they must never be persisted into
+    // scene.loomweave.json or the next Play would build duplicate objects.
+    const keep = (e) => !e.live && !/^ent_live_/.test(String(e.id));
+    const kept = new Set([...this.entities.values()].filter(keep).map((e) => e.id));
+    const root = {
+      world: (this.root?.world || []).filter((id) => kept.has(id)),
+      ui: (this.root?.ui || []).filter((id) => kept.has(id))
+    };
+    const out = { entities: [], root };
     for (const e of this.entities.values()) {
+      if (!keep(e)) continue;
       const { components, ...rest } = e;
       out.entities.push({
         ...rest,
@@ -615,9 +625,14 @@ export class SceneDocument {
 
   load(data) {
     this.entities.clear();
-    this.root = data.root || { world: [], ui: [] };
+    const root = data.root || { world: [], ui: [] };
+    this.root = { world: [...(root.world || [])], ui: [...(root.ui || [])] };
     this.assets.clear();
+    const dropped = new Set();
     for (const e of data.entities || []) {
+      // Legacy files may contain runtime mirrors written by an older editor;
+      // they are not real scene content and are rebuilt on mount.
+      if (e.live || /^ent_live_/.test(String(e.id || ''))) { dropped.add(e.id); continue; }
       const { components, ...rest } = e;
       const entity = { ...rest, components: new Map() };
       if (e.suggestions) entity.suggestions = { ...e.suggestions };
@@ -627,6 +642,10 @@ export class SceneDocument {
         entity.components.set(c.id, comp);
       }
       this.entities.set(e.id, entity);
+    }
+    if (dropped.size) {
+      this.root.world = this.root.world.filter((id) => !dropped.has(id));
+      this.root.ui = this.root.ui.filter((id) => !dropped.has(id));
     }
     this.undo.length = 0;
     this.redo.length = 0;
