@@ -192,6 +192,9 @@ function rebuildViews() {
   viewObjects.clear();
   for (const e of doc.entities.values()) {
     if (e.layer === 'ui') continue; // UI layer renders in the 2D canvas
+    // Runtime mirrors belong to the running project (play/pause state); they
+    // are never part of the editor's WebGL scene in edit mode.
+    if (e.live) continue;
     const o = buildObject(e);
     syncObject(o, e);
     scene.add(o);
@@ -309,9 +312,9 @@ function drawOverlay() {
     overlayPushTimer = setTimeout(() => {
       overlayPushTimer = null;
       // Detected DOM UI takes priority over the 3D selection/gizmo.
-      const shape = state.uiSelected && liveUI.desc
+      const shape = state.uiSelected && liveUI.desc && live.paused
         ? { lines: [], hits: [], uiRect: liveUI.desc.rect, uiLabel: uiDescLabel(liveUI.desc) }
-        : (live.playing ? { lines: [], hits: [] } : (buildOverlayShape() || { lines: [], hits: [] }));
+        : (live.playing && !live.paused ? { lines: [], hits: [] } : (buildOverlayShape() || { lines: [], hits: [] }));
       const fp = JSON.stringify(shape);
       if (fp === overlayLastShape) return;
       overlayLastShape = fp;
@@ -485,6 +488,8 @@ function uiInspectorFields(d) {
 }
 
 async function applyUIEdit(uid, key, value) {
+  // DOM UI edits are a paused-state capability: they need the frozen page.
+  if (!live.mounted || !live.paused) return null;
   const d = await liveExec('uiSet', uid, { [key]: value });
   if (!d) return null;
   liveUI.desc = d;
@@ -498,6 +503,8 @@ async function applyUIEdit(uid, key, value) {
 }
 
 async function selectUI(uid, desc) {
+  // UI editing is only available in the frozen (paused) runtime state.
+  if (!live.mounted || !live.paused) return;
   const d = desc || await liveExec('uiInfo', uid);
   if (!d) { clearUISelection(); return; }
   state.uiSelected = d.uid;
@@ -514,18 +521,27 @@ async function selectUI(uid, desc) {
 }
 
 function clearUISelection() {
+  const had = !!state.uiSelected || !!liveUI.desc;
   state.uiSelected = null;
   liveUI.desc = null;
   overlayLastShape = '';
+  if (had) { renderInspector(); renderTree(); broadcastAllPanels(); }
   drawOverlay();
 }
 
 async function syncLiveUI() {
-  if (!live.mounted) { liveUI.list = []; liveUI.desc = null; renderTree(); return; }
+  // Detect the running page's DOM UI only while paused: that is the only
+  // state where UI editing (picking + inspector) is offered.
+  if (!live.mounted || !live.paused) {
+    liveUI.list = [];
+    if (state.uiSelected) { state.uiSelected = null; liveUI.desc = null; overlayLastShape = ''; drawOverlay(); }
+    renderTree();
+    return;
+  }
   liveUI.list = (await liveExec('listUI')) || [];
   if (state.uiSelected && !liveUI.list.some((x) => x.uid === state.uiSelected)) {
     const d = await liveExec('uiInfo', state.uiSelected);
-    if (d) liveUI.list.push(d); else clearUISelection();
+    if (d) liveUI.list.push(d); else { clearUISelection(); return; }
   }
   renderTree();
 }
@@ -579,25 +595,22 @@ function select(id) {
 function is2DGame() { return live.config?.mode === '2d'; }
 
 // UI editing detects the running page's HTML / code-rendered UI elements.
-// It never creates fake UI entities in scene.loomweave.json.
+// It never creates fake UI entities in scene.loomweave.json, and it is only
+// available while paused (frozen page): edit mode never reads the project.
 function renderUiTree() {
   const box = document.getElementById('ui-tree');
   if (!box) return;
   box.innerHTML = '';
-  if (!live.mounted || is2DGame()) {
+  const hint = (text) => {
     const empty = document.createElement('div');
     empty.className = 'tree-empty';
-    empty.textContent = is2DGame() ? '2D 项目：UI 在本场景层级中' : '点「播放」或「暂停」后探测 HTML / 代码渲染的 UI';
+    empty.textContent = text;
     box.appendChild(empty);
-    return;
-  }
-  if (!liveUI.list.length) {
-    const empty = document.createElement('div');
-    empty.className = 'tree-empty';
-    empty.textContent = '未探测到 UI 元素，可点「刷新探测」';
-    box.appendChild(empty);
-    return;
-  }
+  };
+  if (is2DGame()) { hint('2D 项目：UI 在本场景层级中'); return; }
+  if (!live.mounted) { hint('纯场景编辑不读取项目页面；点「播放」→「暂停」冻结后可编辑 UI'); return; }
+  if (!live.paused) { hint('播放中不编辑 UI：点「暂停」冻结游戏后可点选、调参'); return; }
+  if (!liveUI.list.length) { hint('未探测到 UI 元素，可点「刷新探测」'); return; }
   for (const d of liveUI.list) {
     const div = document.createElement('div');
     div.className = 'tree-item' + (state.uiSelected === d.uid ? ' selected' : '');
@@ -623,7 +636,10 @@ function renderTree() {
   const liveOnly = live.mounted;
   const is2D = is2DGame();
   const mk = (e, depth) => {
+    // State-scoped hierarchy: edit mode lists the scene document only;
+    // play/pause lists the running project's live objects (+ session locals).
     if (liveOnly && !e.live && !e.local && !e.pending) return;
+    if (!liveOnly && e.live) return;
     const div = document.createElement('div');
     div.className = 'tree-item' + (e.id === state.selected ? ' selected' : '') + (e.pending ? ' pending-node' : '') + (depth > 0 ? ' child' : '');
     div.dataset.act = 'select'; div.dataset.id = e.id;
@@ -766,16 +782,16 @@ function renderCodeLinks(parent) {
 function renderInspector() {
   const body = document.getElementById('insp-body');
   body.innerHTML = '';
-  if (state.uiSelected && liveUI.desc) {
+  if (state.uiSelected && liveUI.desc && live.paused) {
     const d = liveUI.desc;
     const title = document.createElement('div');
     title.className = 'insp-title';
-    title.innerHTML = `<span class="insp-id">UI ${escapeHtml(uiDescLabel(d))}</span>`;
+    title.innerHTML = `<span class="insp-id">UI ${escapeHtml(uiDescLabel(d))}</span><span class="insp-scope" title="仅暂停态可编辑">页面 DOM</span>`;
     body.appendChild(title);
     const note = document.createElement('p');
     note.className = 'empty';
     note.style.padding = '2px 0 8px';
-    note.textContent = '来自运行页面真实 DOM，修改实时生效';
+    note.textContent = '来自运行页面真实 DOM，暂停态修改实时生效（继续/停止后失效）';
     body.appendChild(note);
     const g = document.createElement('details');
     g.className = 'insp-group'; g.open = true;
@@ -864,7 +880,11 @@ function renderInspector() {
   eid.className = 'insp-id';
   eid.textContent = e.live ? `${e.id} <- 项目对象 ${e.live.object}` : e.id;
   eid.style.color = e.live ? 'var(--ok)' : '';
-  title.appendChild(name); title.appendChild(eid);
+  const scope = document.createElement('span');
+  scope.className = 'insp-scope' + (e.live ? ' live' : '');
+  scope.textContent = e.live ? '运行时对象' : '场景实体';
+  scope.title = e.live ? '来自运行项目，修改直接写回项目对象' : '来自 scene.loomweave.json 场景文档';
+  title.appendChild(name); title.appendChild(eid); title.appendChild(scope);
   body.appendChild(title);
 
   // Transform group
@@ -1997,7 +2017,7 @@ function headHtml(el) {
 }
 
 function inspectorPayload() {
-  if (state.uiSelected && liveUI.desc) {
+  if (state.uiSelected && liveUI.desc && live.paused) {
     return { type: 'inspector', ui: { uid: liveUI.desc.uid, label: uiDescLabel(liveUI.desc) }, fields: uiInspectorFields(liveUI.desc) };
   }
   const id = state.selected;
@@ -2052,6 +2072,7 @@ function applyPanelAction(from, msg) {
   const { act, id, arg } = msg;
   if (act === 'select') {
     if (String(id || '').startsWith('ui:')) selectUI(String(id).slice(3));
+    else if (doc.entities.get(id)?.live && !live.mounted) return;   // runtime mirrors are play/pause-only
     else select(id);
     broadcastAllPanels(); return;
   }
@@ -2860,12 +2881,19 @@ function initProjectHome() {
       setPreviewStatus('播放中 - 点停止回到场景编辑', 'on');
       log('已继续：恢复游戏逻辑', 'ok');
       clearUISelection();
+      liveUI.list = [];
     }
     renderPlayButton();
     overlayLastShape = '';
     drawOverlay();
+    renderTree();
+    broadcastAllPanels();
   };
-  document.getElementById('btn-ui-rescan').onclick = () => syncLiveUI();
+  document.getElementById('btn-ui-rescan').onclick = () => {
+    if (!live.mounted) return toast('先在播放后暂停，冻结页面才能探测 UI');
+    if (!live.paused) return toast('暂停后才能探测和编辑 UI');
+    syncLiveUI();
+  };
   // Scene open/close: the embedded browser shows (or hides) the project's
   // real scene inside the editor. This is NOT a run toggle; game logic is
   // controlled by the play button and stays idle while the scene is open.
@@ -3984,6 +4012,13 @@ if (new URLSearchParams(location.search).has('selftest')) {
       r.checks.previewEventLog = previewEvents.join(',');
       r.checks.projectMounted = live.mounted === true && live.handle?.hasScene === true && live.handle?.hasObjects === true;
       r.checks.liveError = live.error || '';
+      // Playing state: DOM UI is never detected or editable until paused.
+      r.checks.playingUiLockedUntilPause = live.paused === false && state.uiSelected === null
+        && liveUI.list.length === 0 && /播放中不编辑 UI/.test(document.getElementById('ui-tree').textContent);
+      // Single inspector labels the scope of what it is editing.
+      select(waitId);
+      r.checks.inspectorScopeRuntime = /运行时对象/.test(document.getElementById('insp-body').textContent);
+      select(null);
       r.checks.liveOverlayReady = overlayVisible() && !!liveCam && overlayCanvas.style.display !== 'none' && octx !== null;
       // The overlay must not take pointer events: a BrowserView sits above the
       // editor DOM, so input is relayed from the project page (onLiveInput).
@@ -4126,6 +4161,16 @@ if (new URLSearchParams(location.search).has('selftest')) {
       }
       await stopPreview();
       r.checks.previewStops = live.mounted === false && document.getElementById('preview-host').classList.contains('hidden');
+      // Edit state (after stop): hierarchy/viewport/inspector are scene-only.
+      // Runtime mirrors stay in memory for field persistence but never show.
+      r.checks.editHierarchySceneOnly = ![...document.querySelectorAll('#tree .tree-item')].some((el) => /^ent_live_/.test(el.dataset.id || ''));
+      r.checks.editViewportSkipsLive = [...viewObjects.keys()].every((k) => !/^ent_live_/.test(k));
+      r.checks.editUiHintNoProjectRead = /纯场景编辑不读取/.test(document.getElementById('ui-tree').textContent);
+      r.checks.editInspectorEmpty = /选中一个节点/.test(document.getElementById('insp-body').textContent);
+      const sceneOnlyE = [...doc.entities.values()].find((e) => !e.live && e.layer !== 'ui');
+      select(sceneOnlyE?.id || null);
+      r.checks.inspectorScopeScene = !!sceneOnlyE && /场景实体/.test(document.getElementById('insp-body').textContent);
+      select(null);
 
       // Functional: scene document persists into the working directory.
       const sd = await lw().saveDoc('scene.loomweave.json', doc.serialize());

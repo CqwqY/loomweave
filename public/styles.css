@@ -478,13 +478,18 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .insp-body { flex: 1; overflow: auto; padding: 8px 10px; }
 .empty { color: var(--dim); font-size: 12px; padding: 8px; }
 
-.insp-title { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+.insp-title { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; margin-bottom: 6px; }
 .insp-title input {
   background: var(--bg); border: 1px solid var(--border); color: var(--fg);
-  font: inherit; padding: 2px 6px; border-radius: var(--radius); width: 100%;
+  font: inherit; padding: 2px 6px; border-radius: var(--radius); flex: 1 1 120px; min-width: 0;
 }
 .insp-title input:focus { border-color: var(--accent); outline: none; }
 .insp-id { font-size: 10px; color: var(--dim); margin-left: 8px; font-family: Consolas, "Courier New", monospace; }
+.insp-scope {
+  font-size: 10px; line-height: 16px; padding: 0 6px; border: 1px solid var(--border);
+  border-radius: 999px; color: var(--muted); white-space: nowrap;
+}
+.insp-scope.live { color: var(--ok); border-color: var(--ok); }
 
 .insp-group { border: 1px solid var(--border); border-radius: var(--radius); margin: 8px 0; overflow: hidden; background: var(--bg); }
 .insp-group > summary {
