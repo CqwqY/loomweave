@@ -29,6 +29,7 @@ const state = {
 };
 // Detected UI elements from the running project page (real DOM, no manual add).
 const liveUI = { list: [], desc: null };
+const uiSourceMap = new Map();   // uid -> [{ path, line, snippet, score, matched }]
 
 // ---- viewport (Three.js) ------------------------------------------------------
 
@@ -533,7 +534,7 @@ async function syncLiveUI() {
   // Detect the running page's DOM UI only while paused: that is the only
   // state where UI editing (picking + inspector) is offered.
   if (!live.mounted || !live.paused) {
-    liveUI.list = [];
+    liveUI.list = []; uiSourceMap.clear();
     if (state.uiSelected) { state.uiSelected = null; liveUI.desc = null; overlayLastShape = ''; drawOverlay(); }
     renderTree();
     return;
@@ -544,6 +545,45 @@ async function syncLiveUI() {
     if (d) liveUI.list.push(d); else { clearUISelection(); return; }
   }
   renderTree();
+  locateUISources();
+}
+
+// Static fragments from a detected DOM UI element, used to locate the source
+// that creates or fills it. Dynamic numbers and interpolated values are
+// dropped so a template literal like `击杀 ${kills} 剩余敌人 ${left}` still
+// matches on its literal parts.
+function uiSourceNeedles(d) {
+  const out = [];
+  const add = (s) => { const t = String(s || '').trim(); if (t.length >= 2 && !out.includes(t)) out.push(t); };
+  if (d?.id) add(d.id);
+  for (const c of String(d?.cls || '').split(/\s+/)) add(c);
+  for (const m of String(d?.text || '').matchAll(/[\u4e00-\u9fa5]{2,}|[A-Za-z][A-Za-z0-9_-]{1,}/g)) add(m[0]);
+  return out.slice(0, 6);
+}
+let uiLocateSeq = 0;
+async function locateUISources() {
+  const seq = ++uiLocateSeq;
+  const list = [...liveUI.list];
+  uiSourceMap.clear();
+  if (!list.length) { renderUiTree(); return; }
+  const per = new Map(list.map((d) => [d.uid, uiSourceNeedles(d)]));
+  const all = [...new Set([...per.values()].flat())].slice(0, 40);
+  const r = await lw().findInFiles(all).catch(() => null);
+  if (seq !== uiLocateSeq) return;
+  const hits = r?.ok && Array.isArray(r.value) ? r.value : [];
+  for (const [uid, needles] of per) {
+    const low = needles.map((n) => n.toLowerCase());
+    const mine = hits.filter((h) => low.some((n) => h.snippet.toLowerCase().includes(n)))
+      .map((h) => {
+        const s = h.snippet.toLowerCase();
+        const matched = low.filter((n) => s.includes(n));
+        return { ...h, matched, score: matched.length * 4 + (low[0] && s.includes(low[0]) ? 3 : 0) };
+      })
+      .sort((a, b) => b.score - a.score);
+    uiSourceMap.set(uid, mine.slice(0, 4));
+  }
+  renderUiTree();
+  if (state.uiSelected) renderInspector();
 }
 
 function select(id) {
@@ -615,8 +655,18 @@ function renderUiTree() {
     const div = document.createElement('div');
     div.className = 'tree-item' + (state.uiSelected === d.uid ? ' selected' : '');
     div.dataset.act = 'select'; div.dataset.id = 'ui:' + d.uid;
-    div.textContent = uiDescLabel(d);
+    const label = document.createElement('span');
+    label.className = 'ui-label';
+    label.textContent = uiDescLabel(d);
+    div.appendChild(label);
     div.title = `${d.tag}${d.id ? '#' + d.id : ''}${d.cls ? '.' + d.cls.split(/\s+/).join('.') : ''}${d.text ? ' - ' + d.text : ''}`;
+    const loc = (uiSourceMap.get(d.uid) || [])[0];
+    const jump = document.createElement(loc ? 'button' : 'span');
+    jump.className = 'ui-loc' + (loc ? '' : ' none');
+    jump.textContent = loc ? `${baseName(loc.path)}:${loc.line}` : '未定位';
+    jump.title = loc ? `跳转到填充该 UI 的源码: ${loc.path}:${loc.line}\n${loc.snippet}` : '未在源码中找到静态 ID / 类 / 文本片段';
+    if (loc) jump.addEventListener('click', (ev) => { ev.stopPropagation(); jumpToCodeLine(loc.line, loc.path); });
+    div.appendChild(jump);
     div.addEventListener('click', () => selectUI(d.uid));
     box.appendChild(div);
   }
@@ -793,6 +843,29 @@ function renderInspector() {
     note.style.padding = '2px 0 8px';
     note.textContent = '来自运行页面真实 DOM，暂停态修改实时生效（继续/停止后失效）';
     body.appendChild(note);
+    const locs = uiSourceMap.get(d.uid) || [];
+    const src = document.createElement('div');
+    src.className = 'ui-source';
+    const sl = document.createElement('span');
+    sl.className = 'ui-source-title';
+    sl.textContent = '源码定位';
+    src.appendChild(sl);
+    if (!locs.length) {
+      const none = document.createElement('span');
+      none.className = 'ui-source-none';
+      none.textContent = '未定位（动态生成或外部库）';
+      src.appendChild(none);
+    } else {
+      for (const h of locs.slice(0, 3)) {
+        const b = document.createElement('button');
+        b.className = 'ui-source-jump';
+        b.textContent = `${baseName(h.path)}:${h.line}`;
+        b.title = `${h.path}:${h.line}\n${h.snippet}`;
+        b.onclick = () => jumpToCodeLine(h.line, h.path);
+        src.appendChild(b);
+      }
+    }
+    body.appendChild(src);
     const g = document.createElement('details');
     g.className = 'insp-group'; g.open = true;
     g.innerHTML = '<summary>UI 属性</summary>';
@@ -1395,6 +1468,7 @@ function renderEditor() {
   if (!t) { setSaved('', ''); document.getElementById('ed-cursor').textContent = '行 1, 列 1'; }
   updateCursor();
   renderHighlight();
+  renderAskMarks();
 }
 
 function setSaved(text, cls) {
@@ -1447,6 +1521,7 @@ function setView(v) {
   document.getElementById('viewport-panel').classList.toggle('hidden', v !== 'viewport');
   document.getElementById('editor-panel').classList.toggle('hidden', v !== 'code');
   document.getElementById('graph-panel').classList.toggle('hidden', v !== 'graph');
+  document.getElementById('code-ask').classList.toggle('hidden', v !== 'code');
   if (v === 'viewport') { resize(); layoutPreview(); }
   if (v === 'graph') {
     if (graphMode === 'code') loadCodeGraph();
@@ -1865,7 +1940,12 @@ function openPopover(trigger, build) {
   pushOverlayState();
   return el;
 }
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closePopover(); });
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (document.querySelector('.popover')) { closePopover(); return; }
+  if (!document.getElementById('ai-settings-modal').classList.contains('hidden')) closeAISettings();
+  else if (!document.getElementById('ai-drawer').classList.contains('hidden')) toggleAIDrawer(false);
+});
 
 // ---- window system (Blender-style tear-out into real OS windows) ---------------
 //
@@ -2921,7 +3001,7 @@ function initProjectHome() {
     if (!url) return toast('没有可运行的项目地址');
     lw().openExternal(url);
   };
-  document.getElementById('ai-copilot-entry').onclick = () => toast('AI 副驾: 通过 MCP 连接 (见 mcp/README) - Ctrl+K 待实现');
+  document.getElementById('ai-copilot-entry').onclick = () => toggleAIDrawer();
   document.getElementById('res-select').onchange = (e) => {
     renderScale = Number(e.target.value) || 0.75;
     applyRenderScale();
@@ -3018,7 +3098,7 @@ function schedulePreviewLayout(force) { clearTimeout(previewLayoutTimer); previe
 // (the editor still owns all state; the project page keeps running). Every
 // overlay opener/closer calls pushOverlayState().
 function pushOverlayState() { schedulePreviewLayout(true); }
-function domOverlayOpen() { return !!document.querySelector('.modal-mask, .popover, #ctx-menu:not(.hidden)'); }
+function domOverlayOpen() { return !!document.querySelector('.modal-mask, .modal-backdrop:not(.hidden), .popover, .ai-drawer:not(.hidden), #ctx-menu:not(.hidden)'); }
 async function layoutPreview() {
   const running = live.mounted;
   if (!running || !lw()?.previewBounds) return;
@@ -3042,6 +3122,245 @@ async function layoutPreview() {
 window.addEventListener('resize', schedulePreviewLayout);
 new ResizeObserver(() => schedulePreviewLayout()).observe(document.getElementById('center-body'));
 
+
+// ---- built-in AI assistant (OpenAI-compatible, alongside MCP) --------------------------
+let aiSettings = null;
+
+function appendAIMessage(role, text) {
+  const box = document.getElementById('ai-messages');
+  if (!box) return null;
+  if (box.querySelector('.empty')) box.innerHTML = '';
+  const wrap = document.createElement('div');
+  wrap.className = 'ai-msg ' + role;
+  const head = document.createElement('div');
+  head.className = 'ai-msg-role';
+  head.textContent = role === 'user' ? '我' : role === 'err' ? '错误' : 'AI';
+  const body = document.createElement('div');
+  body.textContent = text;
+  wrap.append(head, body);
+  box.appendChild(wrap);
+  box.scrollTop = box.scrollHeight;
+  return body;
+}
+async function loadAISettings() {
+  const r = await lw().aiGetSettings().catch(() => null);
+  if (!r?.ok) return null;
+  aiSettings = r.value;
+  const tag = document.getElementById('ai-drawer-model');
+  if (tag) tag.textContent = `${aiSettings.model}${aiSettings.hasKey ? '' : ' (未配置密钥)'}`;
+  return aiSettings;
+}
+function openAISettings() {
+  loadAISettings().then((s) => {
+    if (!s) return;
+    document.getElementById('ai-set-url').value = s.baseURL;
+    document.getElementById('ai-set-model').value = s.model;
+    document.getElementById('ai-set-key').value = '';
+    document.getElementById('ai-set-prompt').value = s.systemPrompt;
+    document.getElementById('ai-set-temp').value = s.temperature;
+    document.getElementById('ai-set-key-hint').textContent = s.hasKey ? '当前密钥: ' + s.apiKeyMasked + '（留空保持）' : '尚未配置密钥';
+  });
+  document.getElementById('ai-settings-modal').classList.remove('hidden');
+  pushOverlayState();
+}
+function closeAISettings() {
+  document.getElementById('ai-settings-modal').classList.add('hidden');
+  pushOverlayState();
+}
+async function saveAISettings(clearKey = false) {
+  const r = await lw().aiSaveSettings({
+    baseURL: document.getElementById('ai-set-url').value,
+    model: document.getElementById('ai-set-model').value,
+    apiKey: clearKey ? '__CLEAR__' : document.getElementById('ai-set-key').value,
+    systemPrompt: document.getElementById('ai-set-prompt').value,
+    temperature: Number(document.getElementById('ai-set-temp').value)
+  });
+  if (!r?.ok) { toast('设置保存失败: ' + (r?.error || '')); return null; }
+  aiSettings = r.value;
+  const tag = document.getElementById('ai-drawer-model');
+  if (tag) tag.textContent = `${aiSettings.model}${aiSettings.hasKey ? '' : ' (未配置密钥)'}`;
+  closeAISettings();
+  toast('辅助 AI 设置已保存');
+  return aiSettings;
+}
+function toggleAIDrawer(force) {
+  const el = document.getElementById('ai-drawer');
+  const show = force === undefined ? el.classList.contains('hidden') : !!force;
+  el.classList.toggle('hidden', !show);
+  if (show) { renderAIContext(); setTimeout(() => document.getElementById('ai-input')?.focus(), 0); }
+  pushOverlayState();
+}
+function aiSelection() {
+  if (state.view !== 'code' || !activeTab) return null;
+  const ta = codeEl();
+  const s = ta.selectionStart, e = ta.selectionEnd;
+  const line = ta.value.slice(0, s).split('\n').length;
+  return { path: activeTab, line, selected: s !== e ? ta.value.slice(s, e).slice(0, 2000) : '' };
+}
+function renderAIContext() {
+  const el = document.getElementById('ai-ctx');
+  if (!el) return;
+  const parts = [];
+  if (fileState.dir) parts.push('目录 ' + shortDir(fileState.dir));
+  if (activeTab) parts.push('文件 ' + activeTab);
+  const sel = aiSelection();
+  if (sel) parts.push(sel.selected ? `行 ${sel.line} 选区 ${sel.selected.length} 字` : `行 ${sel.line}`);
+  if (state.selected) parts.push('节点 ' + (doc.entities.get(state.selected)?.name || state.selected));
+  if (state.uiSelected) parts.push('UI ' + uiDescLabel(liveUI.desc));
+  el.textContent = parts.length ? '上下文: ' + parts.join(' | ') : '上下文: 无选中';
+  el.title = el.textContent;
+}
+function buildAIContext() {
+  const lines = [];
+  if (fileState.dir) lines.push('工作目录: ' + fileState.dir);
+  const sel = aiSelection();
+  if (sel) {
+    lines.push(`当前文件: ${sel.path} (光标第 ${sel.line} 行)`);
+    if (sel.selected) lines.push('选中代码:\n```\n' + sel.selected + '\n```');
+  }
+  const e = state.selected && doc.entities.get(state.selected);
+  if (e) lines.push(`选中节点: ${e.name} (${e.id}, ${e.live ? '运行时对象' : '场景实体'}) position=${JSON.stringify(e.transform.position)}`);
+  if (state.uiSelected && liveUI.desc) {
+    const d = liveUI.desc;
+    const loc = (uiSourceMap.get(d.uid) || [])[0];
+    lines.push(`选中页面 UI: ${uiDescLabel(d)} (${d.tag}${d.id ? '#' + d.id : ''}, text="${d.text || ''}")` + (loc ? ` 源码 ${loc.path}:${loc.line}` : ''));
+  }
+  const marks = collectAskMarks();
+  if (marks.length) lines.push('源码提问标记:\n' + marks.slice(0, 8).map((m) => `${m.path}:${m.line} ${m.text}`).join('\n'));
+  return lines.join('\n');
+}
+async function askAI(question) {
+  const ctx = buildAIContext();
+  const messages = [];
+  if (ctx) messages.push({ role: 'user', content: '【当前编辑器上下文】\n' + ctx });
+  messages.push({ role: 'user', content: question });
+  const r = await lw().aiChat(messages);
+  if (!r?.ok) throw new Error(r?.error || 'AI 请求失败');
+  return r.value;
+}
+async function sendDrawerQuestion() {
+  const input = document.getElementById('ai-input');
+  const q = input.value.trim();
+  if (!q) return;
+  input.value = '';
+  appendAIMessage('user', q);
+  const holder = appendAIMessage('assistant', '请求中...');
+  try { holder.textContent = await askAI(q); }
+  catch (err) {
+    const wrap = holder.parentElement;
+    wrap.className = 'ai-msg err';
+    wrap.querySelector('.ai-msg-role').textContent = '错误';
+    holder.textContent = String(err?.message || err);
+    if (/API Key/.test(String(err?.message))) openAISettings();
+  }
+  renderAIContext();
+}
+// ---- source @lw:ask markers + code question block ----------------------------------
+function askCommentPrefix(path) {
+  const ext = (String(path || '').split('.').pop() || '').toLowerCase();
+  if (['py', 'sh', 'bash', 'zsh', 'yml', 'yaml', 'toml', 'rb', 'pl'].includes(ext)) return '#';
+  if (['html', 'htm', 'xml', 'svg', 'vue', 'svelte'].includes(ext)) return '<!--';
+  if (['css', 'scss', 'less'].includes(ext)) return '/*';
+  return '//';
+}
+function askCommentSuffix(path) {
+  const ext = (String(path || '').split('.').pop() || '').toLowerCase();
+  if (['html', 'htm', 'xml', 'svg', 'vue', 'svelte'].includes(ext)) return ' -->';
+  if (['css', 'scss', 'less'].includes(ext)) return ' */';
+  return '';
+}
+function collectAskMarks() {
+  const path = activeTab;
+  const t = path && tabs.get(path);
+  if (!t) return [];
+  const out = [];
+  const lines = t.text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/@lw:ask\s+([A-Za-z0-9_-]+)\s*([^\r\n]*)/);
+    if (m) out.push({ path, line: i + 1, uid: m[1], text: m[2].trim(), raw: lines[i].trim() });
+  }
+  return out;
+}
+function renderAskMarks() {
+  const box = document.getElementById('ask-marks');
+  if (!box) return;
+  const f = document.getElementById('ask-file');
+  if (f) f.textContent = activeTab || '';
+  box.innerHTML = '';
+  const marks = collectAskMarks();
+  if (!marks.length) {
+    const s = document.createElement('span');
+    s.className = 'ask-mark none';
+    s.textContent = '无标记（点「插入标记」在光标处添加）';
+    box.appendChild(s);
+    return;
+  }
+  for (const m of marks) {
+    const b = document.createElement('button');
+    b.className = 'ask-mark';
+    b.textContent = `L${m.line} ${m.uid}${m.text ? ' ' + m.text.slice(0, 36) : ''}`;
+    b.title = `${m.path}:${m.line}\n${m.raw}`;
+    b.onclick = () => jumpToCodeLine(m.line, m.path);
+    box.appendChild(b);
+  }
+}
+async function insertAskMark() {
+  if (!activeTab) { toast('先打开一个代码文件'); return; }
+  const ta = codeEl();
+  const t = tabs.get(activeTab);
+  if (!t) return;
+  t.text = ta.value;
+  const q = (document.getElementById('ask-input').value || '').trim().replace(/\s+/g, ' ').slice(0, 120) || '待补充提问';
+  const uid = 'm' + Date.now().toString(36).slice(-4) + Math.random().toString(36).slice(2, 4);
+  const line = `${askCommentPrefix(activeTab)} @lw:ask ${uid} ${q}${askCommentSuffix(activeTab)}`;
+  const pos = ta.selectionStart;
+  const lineStart = ta.value.lastIndexOf('\n', pos - 1) + 1;
+  const insert = line + '\n';
+  ta.value = ta.value.slice(0, lineStart) + insert + ta.value.slice(lineStart);
+  ta.setSelectionRange(pos + insert.length, pos + insert.length);
+  t.text = ta.value;
+  t.dirty = true;
+  renderTabs(); renderHighlight(); updateCursor(); renderAskMarks();
+  const ok = await flushTab(activeTab);
+  if (ok) {
+    const markLine = ta.value.slice(0, lineStart).split('\n').length;
+    log(`插入提问标记 ${uid} -> ${activeTab}:${markLine}`, 'ok');
+    toast('已插入标记并保存');
+  }
+}
+async function sendCodeAsk() {
+  const inp = document.getElementById('ask-input');
+  const q = inp.value.trim();
+  if (!q) { toast('先输入问题'); return; }
+  const reply = document.getElementById('ask-reply');
+  reply.classList.remove('hidden');
+  reply.textContent = '请求中...';
+  try { reply.textContent = await askAI(q); }
+  catch (err) {
+    reply.textContent = String(err?.message || err);
+    if (/API Key/.test(String(err?.message))) openAISettings();
+  }
+}
+
+function initAIAssistant() {
+  document.getElementById('btn-settings').onclick = openAISettings;
+  document.getElementById('btn-ask-mark').onclick = insertAskMark;
+  document.getElementById('btn-ask-send').onclick = sendCodeAsk;
+  document.getElementById('ask-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendCodeAsk(); }
+  });
+  document.getElementById('btn-ai-settings').onclick = openAISettings;
+  document.getElementById('btn-ai-close').onclick = () => toggleAIDrawer(false);
+  document.getElementById('btn-ai-settings-close').onclick = closeAISettings;
+  document.getElementById('btn-ai-settings-cancel').onclick = closeAISettings;
+  document.getElementById('btn-ai-settings-save').onclick = () => saveAISettings(false);
+  document.getElementById('btn-ai-key-clear').onclick = () => saveAISettings(true);
+  document.getElementById('btn-ai-send').onclick = sendDrawerQuestion;
+  document.getElementById('ai-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendDrawerQuestion(); }
+  });
+  loadAISettings();
+}
 
 // ---- AI bridge + pending drawer --------------------------------------------------------
 
@@ -3841,12 +4160,15 @@ loop();
 log('LoomWeave 已启动', 'ok');
 initWorkspace();
 initProjectHome();
+initAIAssistant();
 renderSceneButton();
 renderPlayButton();
 bridge.connect();
 // Debug handle for CDP-driven probes (.tmp/*.cjs): module scope is invisible
 // to Runtime.evaluate, so expose the few entry points the probes need.
-window.__lwDebug = { tearOut, dockBack, winState, state, doc, select, WINDOWS, toggleWindowHidden, applyWinLayout, layoutPreview };
+window.__lwDebug = { tearOut, dockBack, winState, state, doc, select, WINDOWS, toggleWindowHidden, applyWinLayout, layoutPreview,
+  aiSettings: () => aiSettings, aiContext: buildAIContext, askAI, toggleAIDrawer, openAISettings, saveAISettings,
+  findUISource: (uid) => uiSourceMap.get(uid) || [], askMarks: () => collectAskMarks(), insertAskMark, sendCodeAsk };
 
 // Self-test hook: `index.html?selftest=1` runs a functional check and prints a
 // machine-readable line to the console. Electron main captures it and exits

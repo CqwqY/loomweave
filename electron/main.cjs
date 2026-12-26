@@ -96,6 +96,125 @@ ipcHandle('fs:delete', (rel) => ws.remove(rel));
 ipcHandle('fs:rename', (rel, to) => ws.rename(rel, to));
 ipcHandle('fs:copy', (rel, to) => ws.copy(rel, to));
 ipcHandle('fs:stats', (rel) => ws.stats(rel));
+// Locate the source that fills a runtime DOM UI element. `needles` are static
+// fragments lifted from the element's id / class / visible text (dynamic
+// numbers and interpolated values are stripped by the renderer). Returns
+// scored line hits inside the workspace so the editor can jump to the code.
+const SEARCH_SKIP = new Set(['node_modules', '.git', 'dist', 'build', 'vendor', 'vendor-three', '.tmp']);
+ipcHandle('fs:findInFiles', async (needles) => {
+  if (!ws.root) return [];
+  const list = [...new Set((Array.isArray(needles) ? needles : [])
+    .map((n) => String(n || '').trim()).filter((n) => n.length >= 2))].slice(0, 10);
+  if (!list.length) return [];
+  const lower = list.map((n) => n.toLowerCase());
+  const hits = [];
+  const walk = async (rel, depth) => {
+    if (depth > 6 || hits.length >= 400) return;
+    let entries;
+    try { entries = await fs.promises.readdir(ws.resolve(rel), { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      if (SEARCH_SKIP.has(ent.name) || ent.name.startsWith('.')) continue;
+      const p = rel ? rel + '/' + ent.name : ent.name;
+      if (ent.isDirectory()) { await walk(p, depth + 1); continue; }
+      if (!ent.isFile() || !/\.(m?js|cjs|ts|tsx|jsx|html|htm|css|vue|svelte|json|txt|md)$/i.test(ent.name)) continue;
+      let text;
+      try {
+        const st = await fs.promises.stat(ws.resolve(p));
+        if (st.size > 1024 * 1024) continue;
+        text = await fs.promises.readFile(ws.resolve(p), 'utf8');
+      } catch { continue; }
+      const lines = text.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const low = lines[i].toLowerCase();
+        let score = 0;
+        const matched = [];
+        for (let k = 0; k < lower.length; k++) {
+          if (low.includes(lower[k])) { score += k < 2 ? 3 : 1; matched.push(list[k]); }
+        }
+        if (!score) continue;
+        hits.push({ path: p, line: i + 1, snippet: lines[i].trim().slice(0, 180), score, matched });
+        if (hits.length >= 400) break;
+      }
+    }
+  };
+  await walk('', 0);
+  const isSource = (p) => /\.(m?js|cjs|ts|tsx|jsx|html|htm|css|vue|svelte)$/i.test(p);
+  hits.sort((a, b) => (b.score + (b.matched.length > 1 ? 4 : 0)) - (a.score + (a.matched.length > 1 ? 4 : 0))
+    || (isSource(a.path) === isSource(b.path) ? 0 : isSource(a.path) ? -1 : 1));
+  return hits.slice(0, 120);
+});
+// --- built-in AI assistant (OpenAI-compatible) ----------------------------------
+// Settings are user-level (not inside the project workspace) so switching
+// working directories never loses the model configuration. The API key is
+// never echoed back in full and never written to logs.
+const AI_SETTINGS_FILE = () => path.join(app.getPath('userData'), 'ai-settings.json');
+const AI_DEFAULTS = {
+  baseURL: 'https://api.openai.com/v1',
+  model: 'gpt-4o-mini',
+  apiKey: '',
+  systemPrompt: '你是 LoomWeave 编辑器内的辅助 AI，帮助用户理解与修改 Three.js / 2D 项目源码和场景。回答简洁、给具体文件与行号，不要臆造 API。',
+  temperature: 0.3
+};
+function readAISettings() {
+  try { return { ...AI_DEFAULTS, ...JSON.parse(fs.readFileSync(AI_SETTINGS_FILE(), 'utf8')) }; }
+  catch { return { ...AI_DEFAULTS }; }
+}
+function publicAISettings(s) {
+  return {
+    baseURL: s.baseURL, model: s.model, systemPrompt: s.systemPrompt,
+    temperature: s.temperature,
+    apiKeyMasked: s.apiKey ? s.apiKey.slice(0, 3) + '****' + s.apiKey.slice(-3) : '',
+    hasKey: !!s.apiKey
+  };
+}
+ipcHandle('ai:getSettings', () => publicAISettings(readAISettings()));
+ipcHandle('ai:saveSettings', (partial) => {
+  const cur = readAISettings();
+  const next = { ...cur };
+  for (const k of ['baseURL', 'model', 'systemPrompt']) {
+    if (typeof partial?.[k] === 'string') next[k] = partial[k].trim() || cur[k];
+  }
+  if (partial?.temperature !== undefined) {
+    const t = Number(partial.temperature);
+    if (Number.isFinite(t)) next.temperature = Math.max(0, Math.min(2, t));
+  }
+  if (typeof partial?.apiKey === 'string') {
+    if (partial.apiKey === '__CLEAR__') next.apiKey = '';
+    else if (partial.apiKey.trim()) next.apiKey = partial.apiKey.trim();
+  }
+  if (!/^https?:\/\//i.test(next.baseURL)) throw new Error('API 地址必须以 http:// 或 https:// 开头');
+  fs.mkdirSync(path.dirname(AI_SETTINGS_FILE()), { recursive: true });
+  fs.writeFileSync(AI_SETTINGS_FILE(), JSON.stringify(next, null, 2), 'utf8');
+  return publicAISettings(next);
+});
+ipcHandle('ai:chat', async (messages) => {
+  const s = readAISettings();
+  if (!s.apiKey) throw new Error('未配置 API Key：点顶栏「设置」填写后重试');
+  if (!/^https?:\/\//i.test(s.baseURL)) throw new Error('API 地址无效');
+  if (!Array.isArray(messages) || !messages.length) throw new Error('没有消息可发送');
+  const url = s.baseURL.replace(/\/+$/, '') + '/chat/completions';
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + s.apiKey },
+    body: JSON.stringify({
+      model: s.model,
+      messages: [{ role: 'system', content: s.systemPrompt }, ...messages.map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: String(m.content || '') }))],
+      temperature: s.temperature
+    }),
+    signal: AbortSignal.timeout(60000)
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`AI 接口 ${res.status}: ${text.slice(0, 240)}`);
+  try {
+    const data = JSON.parse(text);
+    const content = data?.choices?.[0]?.message?.content;
+    if (typeof content !== 'string') throw new Error('AI 返回中没有 choices[0].message.content');
+    return content;
+  } catch (err) {
+    if (/AI 返回中/.test(String(err?.message))) throw err;
+    throw new Error('AI 响应解析失败: ' + text.slice(0, 240));
+  }
+});
 ipcHandle('shell:openExternal', async (url) => {
   // Only http(s) URLs: the editor never passes file:// or custom schemes here.
   if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) throw new Error('only http(s) URLs can be opened externally');

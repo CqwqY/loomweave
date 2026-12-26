@@ -30,6 +30,10 @@ contextBridge.exposeInMainWorld('loomweave', {
   renameFile: (rel, to) => ipcRenderer.invoke('fs:rename', rel, to),
   copyFile: (rel, to) => ipcRenderer.invoke('fs:copy', rel, to),
   fileStats: (rel) => ipcRenderer.invoke('fs:stats', rel),
+  findInFiles: (needles) => ipcRenderer.invoke('fs:findInFiles', needles),
+  aiGetSettings: () => ipcRenderer.invoke('ai:getSettings'),
+  aiSaveSettings: (partial) => ipcRenderer.invoke('ai:saveSettings', partial),
+  aiChat: (messages) => ipcRenderer.invoke('ai:chat', messages),
   onFsChanged: (fn) => { const h = (_e, evt) => fn(evt); ipcRenderer.on('fs:changed', h); return () => ipcRenderer.removeListener('fs:changed', h); },
   // Open a URL in the user's default browser (the "external browser" button).
   openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),

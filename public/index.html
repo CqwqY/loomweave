@@ -21,6 +21,7 @@
     </div>
     <div class="tb-right">
       <button id="btn-windows" title="窗口: 显示 / 隐藏 / 重置布局">窗口</button>
+      <button id="btn-settings" title="辅助 AI 设置 (API 地址 / 模型 / 密钥)">设置</button>
       <span class="tb-sep"></span>
       <button id="btn-undo" title="撤销 (Ctrl+Z)">撤销</button>
       <button id="btn-redo" title="重做 (Ctrl+Y)">重做</button>
@@ -185,6 +186,19 @@
               <textarea id="code-editor" class="code-editor" spellcheck="false" placeholder="在左侧资源管理器中选择一个文件开始编辑&#10;&#10;Ctrl+S 保存 &#183; Ctrl+W 关闭标签 &#183; F5 运行项目"></textarea>
             </div>
             <div id="editor-status" class="editor-status"><span id="ed-lang">-</span><span id="ed-cursor">行 1, 列 1</span><span id="ed-saved"></span></div>
+            <div id="code-ask" class="code-ask hidden">
+              <div class="code-ask-head">
+                <span class="ask-title">代码提问</span>
+                <span id="ask-file" class="ask-file"></span>
+                <button id="btn-ask-mark" title="在光标处插入 @lw:ask 注释标记并保存">插入标记</button>
+              </div>
+              <div id="ask-marks" class="code-ask-marks"></div>
+              <div class="code-ask-row">
+                <textarea id="ask-input" rows="2" spellcheck="false" placeholder="针对当前文件 / 选区提问 (Ctrl+Enter 发送)"></textarea>
+                <button id="btn-ask-send">提问</button>
+              </div>
+              <div id="ask-reply" class="code-ask-reply hidden"></div>
+            </div>
           </section>
         </section>
         <section id="graph-panel" class="center-pane hidden">
@@ -253,6 +267,41 @@
     </aside>
     <div id="ctx-menu" class="ctx-menu hidden"></div>
   </main>
+
+  <div id="ai-drawer" class="ai-drawer hidden" aria-label="AI 副驾">
+    <div class="panel-header">
+      <span>AI 副驾 <span id="ai-drawer-model" class="ai-model-tag"></span></span>
+      <span class="panel-tools">
+        <button id="btn-ai-settings" title="配置辅助 AI">设置</button>
+        <button id="btn-ai-close" title="关闭 (Esc)">x</button>
+      </span>
+    </div>
+    <div id="ai-messages" class="ai-messages"><p class="empty">输入问题开始对话；上下文自动附带当前文件、选区与选中节点</p></div>
+    <div class="ai-compose">
+      <div id="ai-ctx" class="ai-ctx"></div>
+      <textarea id="ai-input" rows="3" spellcheck="false" placeholder="向辅助 AI 提问 (Ctrl+Enter 发送)"></textarea>
+      <div class="ai-actions"><button id="btn-ai-send">发送</button></div>
+    </div>
+  </div>
+
+  <div id="ai-settings-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="panel-header"><span>辅助 AI 设置</span><button id="btn-ai-settings-close" title="关闭">x</button></div>
+      <div class="modal-body">
+        <label>API 地址 <input id="ai-set-url" type="text" placeholder="https://api.openai.com/v1"></label>
+        <label>模型 <input id="ai-set-model" type="text" placeholder="gpt-4o-mini"></label>
+        <label>API Key <input id="ai-set-key" type="password" placeholder="留空保持现有密钥"><span id="ai-set-key-hint" class="ai-key-hint"></span></label>
+        <label>系统提示 <textarea id="ai-set-prompt" rows="4"></textarea></label>
+        <label>温度 <input id="ai-set-temp" type="number" step="0.1" min="0" max="2"></label>
+        <p class="ai-settings-note">设置保存在本机用户目录，不写入工作区；MCP 外部代理仍可并行使用。</p>
+      </div>
+      <div class="modal-actions">
+        <button id="btn-ai-key-clear">清除密钥</button>
+        <button id="btn-ai-settings-cancel">取消</button>
+        <button id="btn-ai-settings-save">保存</button>
+      </div>
+    </div>
+  </div>
 </div>
 
 <script type="module">
