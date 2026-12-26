@@ -228,7 +228,7 @@ ipcHandle('ai:saveSession', (root, session) => {
 });
 // Shared model call: OpenAI-compatible /chat/completions, optional tools and
 // optional SSE streaming (deltas are pushed to the renderer as 'ai:delta').
-const AGENT_SYSTEM = '你可以调用工具查看与修改工作目录中的文件：list_files 列目录，read_file 读文件，search_code 搜索代码，open_file 在编辑器打开并跳转。修改代码必须调用 edit_file 或 write_file，宿主会弹窗请求用户许可；用户拒绝后不要重复尝试同一修改。编辑器内置物理引擎 cannon-es 与渲染引擎 three.js，能力以组件形式挂在场景物体上：用 list_scene 查看场景实体，用 add_component / set_component 给物体添加或调整 Rigidbody（mode dynamic|static|kinematic, mass, drag, angularDrag, gravityScale, useGravity, freezeRotation, lockPosition）、Collider（collision simple|complex, shape box|sphere|capsule|cylinder|mesh, size, radius, height, center, isTrigger, friction, restitution）、MeshRenderer（mesh, color, metalness, roughness, emissive, opacity, wireframe）等组件，这些改动同样先请求许可。项目参数（物理重力/步长、渲染背景/色调映射/雾、兑换码 gameplay.codes 与通用条目 gameplay.entries）存放在项目设置大图 loomweave.settings.json：用 get_project_settings 读取、update_project_settings 修改（同样需要许可）。兑换码等简单重复条目允许人直接编辑。回答用中文、简洁。引用代码位置一律写成 相对路径:行号（例如 src/main.js:42），不要用 Markdown 链接包裹，编辑器会自动把它渲染成可点击的跳转卡片；需要直接带用户去看某处时调用 open_file。';
+const AGENT_SYSTEM = '你可以调用工具查看与修改工作目录中的文件：list_files 列目录，read_file 读文件，search_code 搜索代码，open_file 在编辑器打开并跳转。修改代码必须调用 edit_file 或 write_file，宿主会弹窗请求用户许可；用户拒绝后不要重复尝试同一修改。编辑器内置物理引擎 cannon-es 与渲染引擎 three.js，能力以组件形式挂在场景物体上：用 list_scene 查看场景实体，用 add_component / set_component 给物体添加或调整 Rigidbody（mode dynamic|static|kinematic, mass, drag, angularDrag, gravityScale, useGravity, freezeRotation, lockPosition）、Collider（collision simple|complex, shape box|sphere|capsule|cylinder|mesh, size, radius, height, center, isTrigger, friction, restitution）、MeshRenderer（mesh, color, metalness, roughness, emissive, opacity, wireframe）等组件，这些改动同样先请求许可。项目参数（物理重力/步长、渲染背景/色调映射/雾、自定义条目 gameplay.entries：{name,value} 键值对）存放在项目设置大图 loomweave.settings.json：用 get_project_settings 读取、update_project_settings 修改（同样需要许可）。自定义条目是重复性的简单配置，由人直接增删改（兑换码等也作为普通条目），AI 只在用户要求时补充。回答用中文、简洁。引用代码位置一律写成 相对路径:行号（例如 src/main.js:42），不要用 Markdown 链接包裹，编辑器会自动把它渲染成可点击的跳转卡片；需要直接带用户去看某处时调用 open_file。';
 function aiApiMessage(m) {
   if (m.role === 'tool') return { role: 'tool', tool_call_id: m.tool_call_id, content: String(m.content ?? '') };
   if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
@@ -464,11 +464,22 @@ ipcHandle('project:create', async (opts) => {
   if (!ws.root) throw new Error('open a working directory first');
   // A discovered scene passes its real entry; never scaffold over it.
   const entry = explicitEntry || (mode === '2d' ? 'src/main2d.js' : 'src/main.js');
+  // Starter template (sample scene) only goes into an EMPTY directory. A
+  // folder that already has content (user code, an existing repo) must never
+  // get a sample entry injected into it.
+  const dirEmpty = !fs.readdirSync(ws.root).length;
+  const canScaffold = opts?.scaffold !== false && write;
   if (explicitEntry) {
     // The entry already exists: it is the user's code. Link, do not generate.
     const exists = await fs.promises.stat(ws.resolve(entry)).then(() => true).catch(() => false);
-    if (!exists && opts?.scaffold !== false && write) project.scaffold(mode, entry);
-  } else if (opts?.scaffold !== false && write) project.scaffold(mode, entry);
+    if (!exists) {
+      if (!dirEmpty) throw new Error('目录已有内容：不注入示例模板，请把入口指向已有文件');
+      if (canScaffold) project.scaffold(mode, entry);
+    }
+  } else {
+    if (!dirEmpty) throw new Error('目录已有内容：不注入示例场景，请填写已有入口文件后链接');
+    if (canScaffold) project.scaffold(mode, entry);
+  }
   let config;
   if (write) config = project.writeConfig({ mode, entry, devUrl: opts?.devUrl ?? '' });
   else {

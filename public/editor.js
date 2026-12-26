@@ -148,7 +148,7 @@ async function pick(e) {
 const viewObjects = new Map(); // entityId -> Object3D
 // Project-level settings (loomweave.settings.json in the working directory):
 // engine parameters for the built-in physics/render runtimes plus simple
-// human-maintained lists such as redeem codes. Loaded per workspace below.
+// human-maintained key/value entries. Loaded per workspace below.
 let projectSettings = null;
 // Built-in physics simulation state (editor viewport only; never mutates the
 // scene document, restores transforms on stop).
@@ -189,11 +189,20 @@ function materialFor(entity) {
 // it follows the object's transform (Unity/UE show colliders as overlays).
 function buildColliderHelper(entity) {
   const col = [...entity.components.values()].find((x) => x.type === 'Collider');
-  if (!col) return null;
-  const f = col.fields || {};
+  const rb = [...entity.components.values()].find((x) => x.type === 'Rigidbody');
+  if (!col && !rb) return null;
+  const f = col ? (col.fields || {}) : {};
   const [cx, cy, cz] = Array.isArray(f.center) ? f.center : [0, 0, 0];
   let geo;
-  if (f.collision === 'complex' || f.shape === 'mesh') {
+  if (!col) {
+    // Rigidbody without a Collider: show the implicit shape built from the
+    // rendered mesh (box, sphere, or a thin slab for planes), same rule as
+    // buildPhysicsWorld.
+    const meshType = rendererFields(entity).mesh || 'box';
+    if (meshType === 'sphere') geo = new THREE.EdgesGeometry(new THREE.SphereGeometry(0.5, 12, 8));
+    else if (meshType === 'plane') geo = new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 0.04, 1));
+    else geo = new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1));
+  } else if (f.collision === 'complex' || f.shape === 'mesh') {
     const meshType = rendererFields(entity).mesh || 'box';
     geo = new THREE.EdgesGeometry(geoFor(meshType));
   } else if (f.shape === 'sphere') {
@@ -1146,6 +1155,23 @@ function renderInspector() {
           input.appendChild(op);
         }
         input.addEventListener('change', () => { doc.setField(id, c.id, k, input.value, { source: 'human' }); onFieldChanged(id); });
+      } else if (Array.isArray(val) && val.length === 3 && val.every((n) => typeof n === 'boolean')) {
+        // Boolean triple such as Rigidbody.lockPosition: three toggles (X/Y/Z).
+        input = document.createElement('div');
+        input.className = 'vec3 vec3-bool';
+        val.forEach((b, i) => {
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.checked = !!b;
+          cb.title = ['X', 'Y', 'Z'][i];
+          cb.addEventListener('change', () => {
+            const arr = [...c.fields[k]];
+            arr[i] = cb.checked;
+            doc.setField(id, c.id, k, arr, { source: 'human' });
+            onFieldChanged(id);
+          });
+          input.appendChild(cb);
+        });
       } else if (t === 'vec3' && Array.isArray(val) && val.length === 3 && val.every((n) => typeof n === 'number')) {
         input = document.createElement('div');
         input.className = 'vec3';
@@ -2558,6 +2584,9 @@ async function renderExampleCards() {
 function shortDir(p) { return p ? p.split(/[\\/]/).pop() : ''; }
 
 async function applyWorkspace(dir) {
+  // The previous project's last (possibly still debounced) settings edit
+  // belongs to the old root; flush it before the directory switches.
+  await flushProjectSettingsSave();
   // Tabs and the code graph belong to the previous root; clear them before
   // the new directory is applied so nothing from it carries over.
   resetAISession();
@@ -3696,8 +3725,8 @@ const AGENT_TOOLS = [
   { type: 'function', function: { name: 'list_scene', description: '列出当前场景文档的实体（id、名称、位置、组件与字段），用于查找要给哪个物体加组件。', parameters: { type: 'object', properties: {} } } },
   { type: 'function', function: { name: 'add_component', description: '给场景实体添加内置引擎组件（以组件形式挂到物体上，需要用户许可）：Rigidbody 刚体 {mode dynamic|static|kinematic, mass, drag, angularDrag, gravityScale, useGravity, freezeRotation, lockPosition}、Collider 碰撞体 {collision simple|complex, shape box|sphere|capsule|cylinder|mesh, size, radius, height, center, isTrigger, friction, restitution}、MeshRenderer 渲染 {mesh, color, metalness, roughness, emissive, opacity, wireframe}、Light、Camera。complex 碰撞按渲染网格三角面生成（static 为 Trimesh，dynamic 回退为包围盒）。', parameters: { type: 'object', properties: { entity: { type: 'string', description: '实体 id 或名称' }, type: { type: 'string' }, fields: { type: 'object' }, reason: { type: 'string' } }, required: ['entity', 'type'] } } },
   { type: 'function', function: { name: 'set_component', description: '修改实体已有组件的字段（需要用户许可），只传要改的字段。', parameters: { type: 'object', properties: { entity: { type: 'string', description: '实体 id 或名称' }, type: { type: 'string' }, fields: { type: 'object' }, reason: { type: 'string' } }, required: ['entity', 'type', 'fields'] } } },
-  { type: 'function', function: { name: 'get_project_settings', description: '读取项目设置（loomweave.settings.json）：内置物理 cannon-es / 渲染 three.js 参数，以及 gameplay.codes 兑换码、gameplay.entries 通用条目。', parameters: { type: 'object', properties: {} } } },
-  { type: 'function', function: { name: 'update_project_settings', description: '修改项目设置（需要用户许可后保存到 loomweave.settings.json）：patch 支持 physics {enabled, gravity:[x,y,z], fixedStep, iterations, allowSleep}、render {background, toneMapping, exposure, shadows, pixelRatioCap, fog:{enabled,color,near,far}}、gameplay {codes:[{code,reward,limit}], entries:[{name,value}], addCode:{code,reward,limit}, removeCode:"码"}。', parameters: { type: 'object', properties: { patch: { type: 'object' }, reason: { type: 'string' } }, required: ['patch'] } } }
+  { type: 'function', function: { name: 'get_project_settings', description: '读取项目设置（loomweave.settings.json）：内置物理 cannon-es / 渲染 three.js 参数，以及 gameplay.entries 自定义条目（{name, value} 键值对）。', parameters: { type: 'object', properties: {} } } },
+  { type: 'function', function: { name: 'update_project_settings', description: '修改项目设置（需要用户许可后保存到 loomweave.settings.json）：patch 支持 physics {enabled, gravity:[x,y,z], fixedStep, iterations, allowSleep}、render {background, toneMapping, exposure, shadows, pixelRatioCap, fog:{enabled,color,near,far}}、gameplay {entries:[{name,value}], addEntry:{name,value}, removeEntry:"名称"}。', parameters: { type: 'object', properties: { patch: { type: 'object' }, reason: { type: 'string' } }, required: ['patch'] } } }
 ];
 let agentHistory = [];
 const pendingApprovals = new Set();
@@ -3922,7 +3951,7 @@ async function executeAgentTool(name, args) {
   }
   if (name === 'get_project_settings') {
     const st = projectSettings || normalizeProjectSettings(null);
-    return { text: JSON.stringify(st, null, 1), summary: `${st.gameplay.codes.length} 个兑换码` };
+    return { text: JSON.stringify(st, null, 1), summary: `${st.gameplay.entries.length} 个条目` };
   }
   if (name === 'update_project_settings') {
     const cur = projectSettings || normalizeProjectSettings(null);
@@ -3934,10 +3963,12 @@ async function executeAgentTool(name, args) {
       if (p === undefined) continue;
       if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error(`patch.${sec} 必须是对象`);
       if (sec === 'gameplay') {
-        if (p.codes !== undefined) { if (!Array.isArray(p.codes)) throw new Error('gameplay.codes 必须是数组'); next.gameplay.codes = p.codes; }
         if (p.entries !== undefined) { if (!Array.isArray(p.entries)) throw new Error('gameplay.entries 必须是数组'); next.gameplay.entries = p.entries; }
-        if (p.addCode !== undefined) { if (!p.addCode || typeof p.addCode !== 'object') throw new Error('addCode 必须是 {code, reward, limit}'); next.gameplay.codes.push({ code: String(p.addCode.code || ''), reward: String(p.addCode.reward || ''), limit: Number(p.addCode.limit) || 1 }); }
-        if (p.removeCode !== undefined) next.gameplay.codes = next.gameplay.codes.filter((c) => c.code !== String(p.removeCode));
+        if (p.addEntry !== undefined) {
+          if (!p.addEntry || typeof p.addEntry !== 'object' || Array.isArray(p.addEntry)) throw new Error('addEntry 必须是 {name, value}');
+          next.gameplay.entries.push({ name: String(p.addEntry.name || ''), value: String(p.addEntry.value || '') });
+        }
+        if (p.removeEntry !== undefined) next.gameplay.entries = next.gameplay.entries.filter((c) => c.name !== String(p.removeEntry));
       } else {
         if (sec === 'render' && p.fog !== undefined) { if (!p.fog || typeof p.fog !== 'object') throw new Error('render.fog 必须是对象'); next.render.fog = { ...next.render.fog, ...p.fog }; }
         for (const [k, v] of Object.entries(p)) {
@@ -5015,7 +5046,7 @@ function loop() {
 // ---- project settings (big graph panel) + built-in engine runtimes ------------
 // Stored in the working directory as loomweave.settings.json so it travels
 // with the project. Humans edit it directly in the settings view (render
-// settings, physics, redeem codes, generic entries); the AI edits the same
+// settings, physics, and generic entries); the AI edits the same
 // file through its update_project_settings tool with a permission card.
 const SETTINGS_FILE = 'loomweave.settings.json';
 const DEFAULT_PROJECT_SETTINGS = {
@@ -5037,9 +5068,10 @@ const DEFAULT_PROJECT_SETTINGS = {
     pixelRatioCap: 1.5,
     fog: { enabled: false, color: '#050505', near: 20, far: 80 }
   },
+  // Generic human-maintained key/value list (redeem codes, prompts, starting
+  // values ...). Deliberately no hardcoded per-genre sections.
   gameplay: {
-    codes: [],   // 兑换码: { code, reward, limit }
-    entries: []  // 通用条目: { name, value }
+    entries: []  // 自定义条目: { name, value }
   }
 };
 const TONE_MAPPINGS = {
@@ -5072,31 +5104,48 @@ function normalizeProjectSettings(raw) {
   const fogNear = clampNum(fg.near, 20, 0, 10000);
   const fogFar = Math.max(fogNear + 0.1, clampNum(fg.far, 80, 0.1, 100000));
   out.render.fog = { enabled: fg.enabled === true, color: cleanHex(fg.color, '#050505'), near: fogNear, far: fogFar };
-  out.gameplay.codes = (Array.isArray(gp.codes) ? gp.codes : []).filter((o) => o && typeof o === 'object').slice(0, 500).map((o) => ({
-    code: String(o.code ?? ''), reward: String(o.reward ?? ''), limit: Math.round(clampNum(o.limit, 1, 1, 1000000))
-  }));
-  out.gameplay.entries = (Array.isArray(gp.entries) ? gp.entries : []).filter((o) => o && typeof o === 'object').slice(0, 500).map((o) => ({
+  // Fold a legacy fixed `codes` list into the generic entries so no data is
+  // lost when reading older files.
+  const rawEntries = (Array.isArray(gp.entries) ? gp.entries : []).filter((o) => o && typeof o === 'object');
+  for (const c of (Array.isArray(gp.codes) ? gp.codes : [])) {
+    if (!c || typeof c !== 'object') continue;
+    const name = String(c.code ?? '');
+    if (!rawEntries.some((o) => String(o.name ?? '') === name)) rawEntries.push({ name, value: String(c.reward ?? '') });
+  }
+  out.gameplay.entries = rawEntries.slice(0, 500).map((o) => ({
     name: String(o.name ?? ''), value: String(o.value ?? '')
   }));
   return out;
 }
 let settingsSaveTimer = null;
+let settingsDirty = false;
 function setSettingsSaved(text, cls) { const el = document.getElementById('settings-saved'); if (el) { el.textContent = text; el.className = cls || ''; } }
 function scheduleSaveProjectSettings(immediate) {
   if (!fileState.dir) return;
   const dir = fileState.dir;
+  settingsDirty = true;
   clearTimeout(settingsSaveTimer);
   const write = async () => {
     settingsSaveTimer = null;
     if (fileState.dir !== dir || !projectSettings) return;
     const r = await lw().writeFile(SETTINGS_FILE, JSON.stringify(projectSettings, null, 2) + '\n').catch(() => null);
-    if (r?.ok) setSettingsSaved('已保存', 'saved');
+    if (r?.ok) { if (fileState.dir === dir) settingsDirty = false; setSettingsSaved('已保存', 'saved'); }
     else { setSettingsSaved('保存失败', 'dirty'); log('项目设置保存失败: ' + (r?.error || ''), 'err'); }
   };
-  if (immediate) write(); else settingsSaveTimer = setTimeout(write, 200);
+  if (immediate) return write();
+  settingsSaveTimer = setTimeout(write, 200);
+  return Promise.resolve();
+}
+// Write a still-pending debounce before the workspace root changes so the
+// last edit lands in the old project's loomweave.settings.json.
+async function flushProjectSettingsSave() {
+  if (!settingsDirty || !fileState.dir || !projectSettings) return;
+  clearTimeout(settingsSaveTimer); settingsSaveTimer = null;
+  await scheduleSaveProjectSettings(true);
 }
 async function loadProjectSettings(dir) {
   clearTimeout(settingsSaveTimer); settingsSaveTimer = null;
+  settingsDirty = false;
   projectSettings = normalizeProjectSettings(null);
   if (dir) {
     const r = await lw().readFile(SETTINGS_FILE).catch(() => null);
@@ -5146,6 +5195,19 @@ function buildPhysicsWorld() {
   world.solver.iterations = Math.max(1, Math.round(ps.iterations));
   world.defaultContactMaterial.friction = 0.3;
   world.defaultContactMaterial.restitution = 0.1;
+  // cannon-es expresses friction/restitution per material pair, not per body.
+  // Bodies with the same (friction, restitution) pair share one material; all
+  // pairs get a ContactMaterial below (average friction, max restitution).
+  const matCache = new Map();
+  const mats = [];
+  const materialForCollider = (friction, restitution) => {
+    const fr = clampNum(friction, 0.3, 0, 10);
+    const re = clampNum(restitution, 0.1, 0, 1);
+    const key = fr + '|' + re;
+    let m = matCache.get(key);
+    if (!m) { m = new CANNON.Material(key); matCache.set(key, m); mats.push({ mat: m, friction: fr, restitution: re }); }
+    return m;
+  };
   const items = [];
   for (const e of doc.entities.values()) {
     if (e.pending || e.live || e.layer === 'ui') continue;
@@ -5215,10 +5277,19 @@ function buildPhysicsWorld() {
     body.position.set(px, py, pz);
     body.quaternion.setFromEuler(rx, ry, rz, 'XYZ');
     body.userData = { entityId: e.id };
+    body.material = materialForCollider(col ? cf.friction : 0.3, col ? cf.restitution : 0.1);
     world.addBody(body);
     const useGrav = rf.useGravity !== false;
     const gs = useGrav ? (Number.isFinite(Number(rf.gravityScale)) ? Number(rf.gravityScale) : 1) : 0;
     items.push({ id: e.id, entity: e, body, dynamic: dyn, gravityScale: gs });
+  }
+  for (let i = 0; i < mats.length; i++) {
+    for (let j = i; j < mats.length; j++) {
+      world.addContactMaterial(new CANNON.ContactMaterial(mats[i].mat, mats[j].mat, {
+        friction: (mats[i].friction + mats[j].friction) / 2,
+        restitution: Math.max(mats[i].restitution, mats[j].restitution)
+      }));
+    }
   }
   return { world, items };
 }
@@ -5391,33 +5462,14 @@ function renderSettingsPanel() {
   }
   grid.appendChild(rc.card);
 
-  // Gameplay: redeem codes (human-maintained list, AI can edit too)
-  const cc = settingsCard('兑换码', '重复性简单配置，直接由人增删改；AI 也可通过项目设置工具添加或移除。');
-  const codes = ps.gameplay.codes;
-  if (!codes.length) { const empty = document.createElement('div'); empty.className = 'sempty'; empty.textContent = '还没有兑换码，点击下方「+ 添加兑换码」'; cc.body.appendChild(empty); }
-  codes.forEach((c, i) => {
-    const row = document.createElement('div'); row.className = 'slist-row scol-code';
-    row.appendChild(sText(c.code, (v) => { ps.gameplay.codes[i].code = v; commit(); }, '兑换码'));
-    row.appendChild(sText(c.reward, (v) => { ps.gameplay.codes[i].reward = v; commit(); }, '奖励 / 内容'));
-    row.appendChild(sNum(c.limit, (v) => { ps.gameplay.codes[i].limit = v; commit(); }, { step: '1', min: '1' }));
-    const del = document.createElement('button'); del.type = 'button'; del.className = 'sbtn sdel'; del.textContent = '删除';
-    del.onclick = () => { ps.gameplay.codes.splice(i, 1); commit(); };
-    row.appendChild(del);
-    cc.body.appendChild(row);
-  });
-  const addCode = document.createElement('button'); addCode.type = 'button'; addCode.className = 'sbtn'; addCode.textContent = '+ 添加兑换码';
-  addCode.onclick = () => { ps.gameplay.codes.push({ code: '', reward: '', limit: 1 }); commit(); };
-  cc.body.appendChild(addCode);
-  grid.appendChild(cc.card);
-
-  // Generic repeatable entries
-  const ec = settingsCard('通用条目', '任何重复性的名称/内容配置，直接添加即可（如开关、提示语、初始值）。');
+  // 自定义条目：唯一的列表形态配置，由人直接增删改；不再内置任何按游戏类型
+  // 硬编码的分类（兑换码等直接作为普通条目添加）。
+  const ec = settingsCard('自定义条目', '重复性的简单配置由人直接增删改（如兑换码、提示语、初始值）；AI 也可通过项目设置工具修改。');
   const entries = ps.gameplay.entries;
-  if (!entries.length) { const empty = document.createElement('div'); empty.className = 'sempty'; empty.textContent = '还没有条目，点击下方「+ 添加条目」'; ec.body.appendChild(empty); }
   entries.forEach((c, i) => {
     const row = document.createElement('div'); row.className = 'slist-row';
-    row.appendChild(sText(c.name, (v) => { ps.gameplay.entries[i].name = v; commit(); }, '名称'));
-    row.appendChild(sText(c.value, (v) => { ps.gameplay.entries[i].value = v; commit(); }, '内容'));
+    row.appendChild(sText(c.name, (v) => { ps.gameplay.entries[i].name = v; commit(); }, '名称（如 兑换码）'));
+    row.appendChild(sText(c.value, (v) => { ps.gameplay.entries[i].value = v; commit(); }, '内容（如 GOLD100 → 金币 x100）'));
     const del = document.createElement('button'); del.type = 'button'; del.className = 'sbtn sdel'; del.textContent = '删除';
     del.onclick = () => { ps.gameplay.entries.splice(i, 1); commit(); };
     row.appendChild(del);
@@ -5518,8 +5570,7 @@ bridge.connect();
 // to Runtime.evaluate, so expose the few entry points the probes need.
 window.__lwDebug = { tearOut, dockBack, winState, state, doc, select, WINDOWS, toggleWindowHidden, applyWinLayout, layoutPreview,
   aiSettings: () => aiSettings, aiContext: buildAIContext, askAI, toggleAICapsule, matchAIContext, renderMarkdownMd, agentHistory: () => agentHistory,
-  physicsSim, viewObjects, projectSettings: () => projectSettings, togglePhysics, rebuildViews: () => rebuildViews(), rebuildViews: () => rebuildViews(),
-  physicsSim, viewObjects, projectSettings: () => projectSettings, togglePhysics,
+  physicsSim, viewObjects, projectSettings: () => projectSettings, togglePhysics, rebuildViews: () => rebuildViews(),
   openAISettings, saveAISettings,
   findUISource: (uid) => uiSourceMap.get(uid) || [], askMarks: () => collectAskMarks(), insertAskMark,
   transformControls, syncEditGizmo };

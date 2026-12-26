@@ -322,6 +322,7 @@ export function mount({ mount }) {
   const objects = {};
   const add = (id, obj) => { obj.name = id; scene.add(obj); objects[id] = obj; return obj; };
 
+  // Starter content, written only for empty directories (see project:create).
   const hero = add('hero', new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: 0xc9c9c9 })));
   hero.position.set(0, 1, 0);
   add('floor', new THREE.Mesh(new THREE.BoxGeometry(14, 0.2, 14), new THREE.MeshStandardMaterial({ color: 0x262626 }))).position.set(0, -0.1, 0);

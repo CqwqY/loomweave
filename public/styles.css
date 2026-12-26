@@ -1017,3 +1017,5 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .sbtn:hover { border-color: var(--accent); color: var(--accent); }
 .sdel { color: var(--err); padding: 4px 8px; }
 .sdel:hover { border-color: var(--err); color: var(--err); }
+.vec3-bool { display: flex; align-items: center; gap: 10px; padding: 2px 0; }
+.vec3-bool input[type="checkbox"] { width: 14px; height: 14px; accent-color: var(--accent); }

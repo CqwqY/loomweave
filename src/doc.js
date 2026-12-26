@@ -656,7 +656,11 @@ export class SceneDocument {
       const entity = { ...rest, components: new Map() };
       if (e.suggestions) entity.suggestions = { ...e.suggestions };
       for (const c of components || []) {
-        const comp = { ...c, fields: { ...c.fields } };
+        // Older scene files predate newer component fields (e.g. MeshRenderer
+        // material params, Rigidbody mode, Collider friction); backfill them
+        // from the defaults so the inspector and runtimes always see them.
+        const base = COMPONENT_DEFAULTS[c.type];
+        const comp = { ...c, fields: base ? { ...componentDefaults(c.type), ...c.fields } : { ...c.fields } };
         if (c.suggestions) comp.suggestions = { ...c.suggestions };
         entity.components.set(c.id, comp);
       }
