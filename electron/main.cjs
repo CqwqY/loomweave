@@ -144,6 +144,15 @@ ipcHandle('preview:open', async (url) => {
     for (const w of BrowserWindow.getAllWindows()) w.webContents.send('preview:message', type, detail);
   };
   ipcMain.on('lw:msg', onMsg);
+  // Pause shortcut while the project BrowserView has focus. The editor is the
+  // authority, so the key is relayed as a shortcut message instead of toggling
+  // freeze inside the main process. F6 is used rather than Space because Space
+  // is commonly a game action (jump) and the preview owns gameplay input.
+  view.webContents.on('before-input-event', (ev, input) => {
+    if (input.type !== 'keyDown' || input.key !== 'F6' || input.control || input.meta || input.alt) return;
+    ev.preventDefault();
+    for (const w of BrowserWindow.getAllWindows()) w.webContents.send('preview:message', 'shortcut', 'togglePause');
+  });
   view.webContents.once('destroyed', () => ipcMain.removeListener('lw:msg', onMsg));
   // Block any window the project tries to open (target=_blank etc.): the
   // preview is a panel, not a browser session.

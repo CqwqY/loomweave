@@ -128,6 +128,15 @@ contextBridge.executeInMainWorld({
     const GUARD_EVENTS = ['pointerdown', 'pointerup', 'pointermove', 'pointercancel', 'pointerrawupdate', 'mousedown', 'mouseup', 'mousemove', 'click', 'dblclick', 'auxclick', 'contextmenu', 'wheel', 'touchstart', 'touchmove', 'touchend', 'touchcancel', 'keydown', 'keyup', 'keypress', 'beforeinput', 'input', 'paste', 'cut', 'copy', 'drop', 'dragstart', 'drag', 'dragend', 'dragenter', 'dragover', 'dragleave', 'pointerlockchange', 'pointerlockerror'];
     for (const t of GUARD_EVENTS) {
       window.addEventListener(t, (e) => {
+        // Pause shortcut in the page's own world, so it also works for
+        // synthetic/keyboard events that bypass Electron's before-input-event.
+        // It never leaks to the game even while running.
+        if (t === 'keydown' && e.code === 'F6' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.stopImmediatePropagation();
+          if (e.cancelable) e.preventDefault();
+          try { window.postMessage({ __lwShortcut: 'togglePause' }, '*'); } catch { /* ignore */ }
+          return;
+        }
         if (!frozen) return;
         if (RELAY_EVENTS.has(t)) {
           const d = {
@@ -332,16 +341,18 @@ contextBridge.executeInMainWorld({
           while (el && !uiCandidate(el)) el = el.parentElement;
           if (el) return uiDesc(el);
           // HUD overlays often use pointer-events:none, so elementFromPoint
-          // sees the WebGL canvas behind them. Fall back to the smallest
-          // detected UI rect that contains the point.
+          // sees the WebGL canvas behind them. Fall back only to a SMALL
+          // pointer-events:none widget containing the point: a large backdrop
+          // must never swallow a click meant for a 3D scene object while paused.
           let best = null, bestArea = Infinity;
+          const cap = innerWidth * innerHeight * 0.3;
           for (const cand of uiById.values()) {
             if (!cand.isConnected || !uiCandidate(cand)) continue;
+            if (getComputedStyle(cand).pointerEvents !== 'none') continue;
             const r = cand.getBoundingClientRect();
-            if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) {
-              const area = r.width * r.height;
-              if (area < bestArea) { bestArea = area; best = cand; }
-            }
+            const area = r.width * r.height;
+            if (area >= cap || area >= bestArea) continue;
+            if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) { bestArea = area; best = cand; }
           }
           return uiDesc(best);
         } catch { return null; }
@@ -533,7 +544,17 @@ contextBridge.executeInMainWorld({
           return { min: world.min.toArray(), max: world.max.toArray(), corners, edges: edges.length ? edges : null };
         } catch { return null; }
       },
-      redraw: () => { const h = window.__lw; if (h && typeof h.draw === 'function') { try { h.draw(); } catch { /* project's problem */ } } },
+      // Repaint one frame without advancing game logic. Used while paused so
+      // scene edits (transform / fields) are visible even though rAF is frozen.
+      redraw: () => {
+        const h = window.__lw;
+        if (!h) return false;
+        try {
+          if (typeof h.draw === 'function') { h.draw(); return true; }
+          if (h.renderer && h.scene && h.camera) { h.renderer.render(h.scene, h.camera); return true; }
+          return false;
+        } catch { return false; }
+      },
       // Re-emit resize so the project re-fits its renderer/camera after the
       // BrowserView's bounds changed (the page may have loaded at 1x1).
       resize: () => { try { window.dispatchEvent(new Event('resize')); return true; } catch { return false; } },
@@ -673,6 +694,7 @@ window.addEventListener('message', (e) => {
   const d = e.data;
   if (!d || typeof d !== 'object') return;
   if (typeof d.__lwFrozen === 'boolean') { frozenMirror = d.__lwFrozen; return; }
+  if (d.__lwShortcut) { post('shortcut', d.__lwShortcut); return; }
   if (d.__lwRelay) post('input', d.__lwRelay);
 });
 for (const t of RELAY) {

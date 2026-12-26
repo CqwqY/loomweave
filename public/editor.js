@@ -2475,9 +2475,19 @@ function liveExec(method, ...args) {
   const timeout = new Promise((resolve) => setTimeout(() => resolve(null), 4000));
   return Promise.race([r.then((v) => (v?.ok ? v.value : null)).catch(() => null), timeout]);
 }
+let lastPauseShortcutAt = 0;
 async function onPreviewMessage(type, detail) {
   previewEvents.push(type);
   if (type === 'input') { onLiveInput(detail); return; }
+  if (type === 'shortcut' && detail === 'togglePause') {
+    // Electron's before-input-event and the page's main-world guard can in
+    // principle both relay one physical key; one toggle per press only.
+    const now = performance.now();
+    if (now - lastPauseShortcutAt < 150) return;
+    lastPauseShortcutAt = now;
+    document.getElementById('btn-pause').click();
+    return;
+  }
   if (type === 'ready') { log(`预览就绪 ${detail?.href || ''}`); return; }
   if (type === 'error') { live.error = String(detail || ''); setPreviewStatus('项目报错: ' + live.error.slice(0, 120), 'err'); log(`[项目错误] ${live.error}`, 'err'); return; }
   if (type === 'click') { handleLiveClick(detail); return; }
@@ -2581,7 +2591,7 @@ async function writeLiveTransform(entityId, key, arr) {
   const e = doc.entities.get(entityId);
   if (!e?.live) return false;
   const ok = await liveExec('write', e.live.object, key === 'position' ? { position: arr } : key === 'rotation' ? { rotation: arr } : { scale: arr });
-  if (ok) { liveExec('syncColliders'); log(`写入项目对象 ${e.live.object}.${key}`, 'ok'); }
+  if (ok) { liveExec('syncColliders'); if (live.paused) liveExec('redraw'); log(`写入项目对象 ${e.live.object}.${key}`, 'ok'); }
   // World-space outline edges depend on the object's matrix; re-read them so
   // the selection outline follows a rotation/scale (position needs no refresh).
   if (ok && key !== 'position' && state.selected === entityId) refreshLiveEdges(e);
@@ -2741,6 +2751,7 @@ function moveLiveDrag(nx, ny) {
   placeLiveGizmo(arr);
   selBox.box.copy(liveDrag.baseBox).translate(delta);
   liveExec('write', liveDrag.object, { position: arr });
+  if (live.paused) liveExec('redraw');
   liveDrag.last = arr;
 }
 
@@ -2752,7 +2763,7 @@ function endLiveDrag() {
   doc.endAction();
   // One undo step for the whole gesture (the per-move writes were silent).
   if (ent && last) doc.recordFieldStep(eid, 'transform', 'position', [...origin.toArray()], [...last]);
-  if (ent) { liveExec('syncColliders'); log(`移动项目对象 ${ent.live.object}`, 'ok'); select(ent.id); }
+  if (ent) { liveExec('syncColliders'); if (live.paused) liveExec('redraw'); log(`移动项目对象 ${ent.live.object}`, 'ok'); select(ent.id); }
 }
 
 // Pointer input for the live viewport arrives from the project's BrowserView
@@ -2774,11 +2785,14 @@ async function onLiveInput(d) {
     // Left click = select detected UI, then 3D object / gizmo.
     if (d.button === 1) { overlayDragging = { kind: d.shift ? 'pan' : 'orbit', x: d.x, y: d.y }; return; }
     if (d.button !== 0) return;
-    const ui = await liveExec('uiPick', d.x, d.y);
-    if (ui) { await selectUI(ui.uid, ui); return; }
     await syncLiveCamera();
+    // Editor gizmo first, then real DOM UI, then 3D scene objects. While
+    // paused all three are editable; a UI pick must not swallow a click on
+    // the scene or on the move handle.
     const axis = pickGizmo(nx, ny);
     if (axis && state.selected) { overlayDragging = { kind: 'object' }; beginLiveDrag(state.selected, nx, ny, axis); return; }
+    const ui = await liveExec('uiPick', d.x, d.y);
+    if (ui) { await selectUI(ui.uid, ui); return; }
     await pickLiveNDC(nx, ny);
     return;
   }
@@ -2859,7 +2873,7 @@ function initProjectHome() {
       await syncLiveUI();
       renderPlayButton();
       overlayLastShape = '';
-      setPreviewStatus('播放中 - 点停止回到场景编辑；点暂停可冻结并编辑 UI', 'on');
+      setPreviewStatus('播放中 - 点停止回到场景编辑；F6 / 空格暂停', 'on');
       log(`播放：已运行项目源文件 (${live.config?.entry || 'entry'})，游戏接管输入`, 'ok');
     } catch (err) {
       log(`播放失败: ${err && err.stack || err}`, 'err');
@@ -2873,12 +2887,12 @@ function initProjectHome() {
     live.paused = !live.paused;
     await liveExec('setFrozen', live.paused);
     if (live.paused) {
-      setPreviewStatus('已暂停 - 点选 UI 可在检查器调参', 'on');
-      log('已暂停：游戏逻辑冻结，可直接点选 UI 调参', 'ok');
+      setPreviewStatus('已暂停 - 场景对象与 UI 均可点选调参 (F6 / 空格继续)', 'on');
+      log('已暂停：游戏逻辑冻结，场景对象与 HTML/代码渲染 UI 均可编辑', 'ok');
       await syncLiveUI();
-      select(null);
+      clearUISelection();
     } else {
-      setPreviewStatus('播放中 - 点停止回到场景编辑', 'on');
+      setPreviewStatus('播放中 - 点停止回到场景编辑 (F6 / 空格暂停)', 'on');
       log('已继续：恢复游戏逻辑', 'ok');
       clearUISelection();
       liveUI.list = [];
@@ -2943,7 +2957,7 @@ function renderPlayButton() {
   p.classList.toggle('hidden', !fileState.dir || !live.mounted);
   p.classList.toggle('paused', !!live.paused);
   p.innerHTML = live.paused ? '&#9654; 继续' : '&#10074;&#10074; 暂停';
-  p.title = live.paused ? '继续：恢复游戏逻辑' : '暂停：冻结游戏逻辑，可直接点选 HTML/代码渲染的 UI 并在检查器调参';
+  p.title = live.paused ? '继续：恢复游戏逻辑 (F6 / 空格)' : '暂停：冻结游戏逻辑，场景对象与 HTML/代码渲染 UI 均可点选调参 (F6 / 空格)';
 }
 async function endPlay(reason) {
   // Stopping Play closes the BrowserView completely: the editor's own
@@ -3236,6 +3250,7 @@ async function writeLiveField(evt) {
   const value = comp.fields[evt.path];
   const back = await liveExec('writeField', e.live.object, evt.path, value);
   if (back === null) return;
+  if (live.paused) liveExec('redraw');
   // The project may normalise the value; keep our copy identical to its.
   if (back !== value) {
     applyingRemote = true;
@@ -3724,6 +3739,9 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'F2') { e.preventDefault(); setView('code'); return; }
   if (e.key === 'F3') { e.preventDefault(); setView('graph'); return; }
   if (e.key === 'F5') { e.preventDefault(); document.getElementById('btn-preview-browser').click(); return; }
+  // Pause / resume shortcut. F6 works anywhere; Space only while a project is
+  // mounted and focus is outside a text field, so editing/gameplay never clash.
+  if (e.key === 'F6' || (e.code === 'Space' && !inEditor && live.mounted)) { e.preventDefault(); document.getElementById('btn-pause').click(); return; }
   // In the graph view Delete/Backspace act on the selected node/edge, not on
   // the scene entity (the graph canvas also handles it when focused).
   if (state.view === 'graph' && !inEditor && (e.key === 'Delete' || e.key === 'Backspace')) { e.preventDefault(); graphCanvas?.deleteSelected(); return; }
