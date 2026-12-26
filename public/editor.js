@@ -2468,6 +2468,8 @@ async function applyWorkspace(dir) {
   clearTimeout(sceneSaveTimer);
   closeAllTabs();
   fileState.dir = dir;
+  // Restore this project's AI context (transcript + model history).
+  await loadAISessionFor(dir);
   hideWorkspaceHome();
   fileState.expanded = new Set(['']);
   const nameEl = document.getElementById('project-name');
@@ -3442,12 +3444,103 @@ function matchAIContext() {
   }
   return { kind: 'none', label: '未选中内容（自动附带工作目录上下文）', detail: '' };
 }
+// ---- per-workspace AI context persistence ----------------------------------
+// One conversation per workspace root, stored by the main process in
+// userData/ai-sessions.json. Switching directories (or restarting the app)
+// restores that project's transcript and model history; a fresh project starts
+// with its own empty context and never sees another project's messages.
+const AI_INTRO_HTML = '<div class="ai-msg assistant intro"><div class="ai-msg-role">AI 对话</div><div class="ai-md">框选代码或选中节点图卡片后按 Ctrl+K。可调用工具查看文件、搜索代码；修改代码前会先请求许可。</div></div>';
+let aiSessionRoot = null;
+let aiSessionUi = [];          // display transcript entries (serializable)
+let aiSessionSaveTimer = null;
+let aiSessionPending = null;   // { root, payload } snapshot waiting to be written
+let aiSessionLoading = null;   // in-flight session read; sends wait for it
+let aiSessionGen = 0;          // bumped on reset/load; in-flight loops bail out
+function storableCtx(ctx) {
+  const c = ctx || {};
+  return { kind: c.kind || 'none', path: c.path || null, line: c.line || null, nodeId: c.nodeId || null, entityId: c.entityId || null, uid: c.uid || null };
+}
+// Keep the tail of the history for the model, starting on a user message so
+// no tool result is left orphaned from its assistant tool_calls.
+function trimAgentHistory(list, max = 160) {
+  if (list.length <= max) return list.slice();
+  const out = list.slice(list.length - max);
+  while (out.length && out[0].role !== 'user') out.shift();
+  return out.length ? out : list.slice(-max);
+}
+function buildAISessionPayload() {
+  return { version: 1, updatedAt: Date.now(), history: trimAgentHistory(agentHistory), ui: aiSessionUi.slice(-120) };
+}
+function flushAISessionSave() {
+  if (!aiSessionPending) return;
+  clearTimeout(aiSessionSaveTimer);
+  aiSessionSaveTimer = null;
+  const { root, payload } = aiSessionPending;
+  aiSessionPending = null;
+  try { Promise.resolve(lw().aiSaveSession(root, payload)).catch(() => {}); } catch { /* bridge unavailable */ }
+}
+function schedulePersistAISession(immediate) {
+  if (!aiSessionRoot) return;
+  aiSessionPending = { root: aiSessionRoot, payload: buildAISessionPayload() };
+  clearTimeout(aiSessionSaveTimer);
+  if (immediate) { flushAISessionSave(); return; }
+  aiSessionSaveTimer = setTimeout(flushAISessionSave, 150);
+}
 function resetAISession() {
+  flushAISessionSave();
+  clearTimeout(aiSessionSaveTimer); aiSessionSaveTimer = null; aiSessionPending = null;
+  aiSessionGen++;
   agentHistory = [];
+  aiSessionRoot = null;
+  aiSessionUi = [];
   for (const deny of [...pendingApprovals]) deny(false);
   const box = document.getElementById('ai-messages');
-  if (box) box.innerHTML = '<div class="ai-msg assistant intro"><div class="ai-msg-role">AI 对话</div><div class="ai-md">框选代码或选中节点图卡片后按 Ctrl+K。可调用工具查看文件、搜索代码；修改代码前会先请求许可。</div></div>';
+  if (box) box.innerHTML = AI_INTRO_HTML;
 }
+function renderAISessionTranscript() {
+  const box = document.getElementById('ai-messages');
+  if (!box) return;
+  box.innerHTML = '';
+  if (!aiSessionUi.length) { box.innerHTML = AI_INTRO_HTML; return; }
+  for (const e of aiSessionUi) {
+    if (!e) continue;
+    if (e.role === 'user' || e.role === 'err') { appendAIMessage(e.role, String(e.text || '')); continue; }
+    if (e.role !== 'assistant') continue;
+    const body = appendAIMessage('assistant', '');
+    const wrap = body.parentElement;
+    const text = String(e.text || '');
+    if (text) body.innerHTML = renderMarkdownMd(text);
+    for (const st of Array.isArray(e.steps) ? e.steps : []) renderAgentStep(wrap, st);
+    if (e.final) {
+      const cards = renderAIActionCards(text, e.ctx || { kind: 'none' });
+      if (cards) wrap.appendChild(cards);
+    }
+  }
+  box.scrollTop = box.scrollHeight;
+}
+// Called after applyWorkspace sets fileState.dir. Reads the saved session for
+// that root (if any) into memory and repaints the transcript.
+async function loadAISessionFor(root) {
+  const gen = ++aiSessionGen;
+  aiSessionRoot = root || null;
+  aiSessionUi = [];
+  agentHistory = [];
+  const box = document.getElementById('ai-messages');
+  if (box) box.innerHTML = AI_INTRO_HTML;
+  if (!root) return;
+  const pending = lw().aiGetSession(root).catch(() => null);
+  aiSessionLoading = pending;
+  const r = await pending;
+  if (aiSessionLoading === pending) aiSessionLoading = null;
+  if (gen !== aiSessionGen || aiSessionRoot !== root) return; // switched while loading
+  const sess = r && r.ok ? r.value : null;
+  if (sess) {
+    if (Array.isArray(sess.history)) agentHistory = sess.history.filter((m) => m && ['user', 'assistant', 'tool'].includes(m.role));
+    if (Array.isArray(sess.ui)) aiSessionUi = sess.ui.filter((e) => e && ['user', 'assistant', 'err'].includes(e.role));
+  }
+  renderAISessionTranscript();
+}
+window.addEventListener('beforeunload', () => flushAISessionSave());
 function toggleAICapsule(force) {
   const el = document.getElementById('ai-capsule');
   const show = force === undefined ? el.classList.contains('hidden') : !!force;
@@ -3538,6 +3631,21 @@ function addAgentStep(wrap, text) {
   steps.appendChild(d);
   const box = document.getElementById('ai-messages');
   if (box) box.scrollTop = box.scrollHeight;
+  return d;
+}
+// Draw one tool-step row from a serializable descriptor { text, path?, line? }.
+// Rows carrying a file location are clickable jump targets. Shared by live
+// runs and transcript restores.
+function renderAgentStep(wrap, st) {
+  const d = addAgentStep(wrap, String(st?.text || ''));
+  if (!d) return null;
+  if (st?.path) {
+    const line = Math.max(1, Number(st.line) || 1);
+    d.dataset.path = String(st.path);
+    d.dataset.line = String(line);
+    d.classList.add('jumpable');
+    d.title = `点击跳转到 ${st.path}:${line}`;
+  }
   return d;
 }
 function toolStepLabel(name, args) {
@@ -3693,79 +3801,105 @@ async function executeAgentTool(name, args) {
   }
   throw new Error('未知工具: ' + name);
 }
-async function runAgentTool(name, args, wrap) {
-  const step = addAgentStep(wrap, toolStepLabel(name, args));
+async function runAgentTool(name, args, wrap, entry) {
+  const label = toolStepLabel(name, args);
+  const p = String(args?.path || '').replace(/^\.\//, '');
+  const jumpable = p && ['read_file', 'open_file', 'edit_file', 'write_file'].includes(name);
+  const st = { text: label };
+  if (entry) entry.steps.push(st);
+  const stepEl = renderAgentStep(wrap, st);
   try {
     const out = await executeAgentTool(name, args);
-    if (step) {
-      step.textContent = toolStepLabel(name, args) + (out.summary ? ' → ' + out.summary : '');
-      const p = String(args?.path || '').replace(/^\.\//, '');
-      if (p && ['read_file', 'open_file', 'edit_file', 'write_file'].includes(name)) {
-        const line = Math.max(1, Number(args?.line || args?.start_line) || 1);
-        step.dataset.path = p;
-        step.dataset.line = String(line);
-        step.classList.add('jumpable');
-        step.title = `点击跳转到 ${p}:${line}`;
+    st.text = label + (out.summary ? ' → ' + out.summary : '');
+    if (jumpable) { st.path = p; st.line = Math.max(1, Number(args?.line || args?.start_line) || 1); }
+    if (stepEl) {
+      stepEl.textContent = st.text;
+      if (st.path) {
+        stepEl.dataset.path = st.path;
+        stepEl.dataset.line = String(st.line);
+        stepEl.classList.add('jumpable');
+        stepEl.title = `点击跳转到 ${st.path}:${st.line}`;
       }
     }
+    schedulePersistAISession();
     return out.text;
   } catch (err) {
-    const msg = '工具失败: ' + (err?.message || err);
-    if (step) step.textContent = toolStepLabel(name, args) + ' → 失败';
-    return msg;
+    st.text = label + ' → 失败';
+    if (stepEl) stepEl.textContent = st.text;
+    schedulePersistAISession();
+    return '工具失败: ' + (err?.message || err);
   }
 }
 async function runAgentLoop(ctx) {
-  for (let round = 0; round < 8; round++) {
+  const gen = aiSessionGen;
+  for (;;) {
     const body = appendAIMessage('assistant', '');
     const wrap = body.parentElement;
     const head = wrap.querySelector('.ai-msg-role');
+    // Transcript entry for this round: mutated as streaming and tool steps
+    // land, persisted with the session so a restart repaints the same view.
+    const entry = { role: 'assistant', text: '', steps: [], ctx: storableCtx(ctx) };
+    aiSessionUi.push(entry);
     let acc = '';
     let res;
     head.textContent = 'AI 对话 · 思考中';
     try {
       res = await callAIStream(agentHistory, AGENT_TOOLS, (delta) => {
+        if (gen !== aiSessionGen) return;
         acc += delta;
         body.innerHTML = renderMarkdownMd(acc);
         const box = document.getElementById('ai-messages');
         if (box) box.scrollTop = box.scrollHeight;
       });
     } catch (err) {
+      if (gen !== aiSessionGen) return;
       wrap.className = 'ai-msg err';
       head.textContent = '错误';
       body.textContent = String(err?.message || err);
+      aiSessionUi.pop();
+      aiSessionUi.push({ role: 'err', text: String(err?.message || err) });
+      schedulePersistAISession(true);
       if (/API Key/.test(String(err?.message || ''))) openAISettings();
       return;
     }
+    if (gen !== aiSessionGen) return; // workspace switched mid-request
     const content = res?.content || '';
     const toolCalls = res?.toolCalls || [];
     if (content !== acc) body.innerHTML = renderMarkdownMd(content);
     if (!toolCalls.length) {
       head.textContent = 'AI 对话';
       if (!content.trim()) body.innerHTML = renderMarkdownMd('（无文字回复）');
+      entry.text = content.trim() ? content : '（无文字回复）';
+      entry.final = true;
       agentHistory.push({ role: 'assistant', content });
       const cards = renderAIActionCards(content, ctx);
       if (cards) wrap.appendChild(cards);
+      schedulePersistAISession(true);
       const box = document.getElementById('ai-messages');
       if (box) box.scrollTop = box.scrollHeight;
       return;
     }
     head.textContent = 'AI 对话 · 调用工具';
+    entry.text = content || '';
     agentHistory.push({ role: 'assistant', content: content || null, tool_calls: toolCalls });
     for (const tc of toolCalls) {
       let args = {};
       try { args = JSON.parse(tc.function.arguments || '{}') || {}; }
       catch { args = {}; }
-      const out = await runAgentTool(tc.function.name, args, wrap);
+      const out = await runAgentTool(tc.function.name, args, wrap, entry);
+      if (gen !== aiSessionGen) return;
       agentHistory.push({ role: 'tool', tool_call_id: tc.id, name: tc.function.name, content: out });
     }
+    schedulePersistAISession();
   }
-  appendAIMessage('assistant', '已达到单轮工具调用上限 (8)，请继续提问以推进。');
 }
 async function sendCapsuleQuestion() {
   const input = document.getElementById('ai-input');
   const q = input.value.trim();
   if (!q) return;
+  // A session read may still be restoring this project's history; let it land
+  // first so the new turn is appended after the restored context.
+  if (aiSessionLoading) { try { await aiSessionLoading; } catch { /* ignore */ } }
   const box = document.getElementById('ai-messages');
   if (box) box.querySelectorAll('.ai-msg.intro').forEach((n) => n.remove());
   input.value = '';
@@ -3773,9 +3907,15 @@ async function sendCapsuleQuestion() {
   capsuleQuestion = q;
   const ctx = matchAIContext();
   appendAIMessage('user', q);
+  aiSessionUi.push({ role: 'user', text: q });
+  schedulePersistAISession();
   const context = buildAIContext(ctx);
   const first = agentHistory.length === 0;
-  agentHistory.push({ role: 'user', content: (first && context ? '【当前编辑器上下文】\n' + context + '\n\n' : '') + q });
+  // Context rides along on the first message of a session, and on any later
+  // question that has an explicit match (selection, card, node, UI) so a
+  // restored conversation still picks up what the user just pointed at.
+  const attachCtx = !!context && (first || ctx.kind !== 'none');
+  agentHistory.push({ role: 'user', content: (attachCtx ? '【当前编辑器上下文】\n' + context + '\n\n' : '') + q });
   const sendBtn = document.getElementById('btn-ai-send');
   if (sendBtn) sendBtn.disabled = true;
   try { await runAgentLoop(ctx); }

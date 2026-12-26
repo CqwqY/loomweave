@@ -35,6 +35,8 @@ contextBridge.exposeInMainWorld('loomweave', {
   aiSaveSettings: (partial) => ipcRenderer.invoke('ai:saveSettings', partial),
   aiChat: (messages) => ipcRenderer.invoke('ai:chat', messages),
   aiChatStream: (requestId, payload) => ipcRenderer.invoke('ai:chat-stream', requestId, payload),
+  aiGetSession: (root) => ipcRenderer.invoke('ai:getSession', root),
+  aiSaveSession: (root, session) => ipcRenderer.invoke('ai:saveSession', root, session),
   onAIDelta: (fn) => { const h = (_e, msg) => fn(msg); ipcRenderer.on('ai:delta', h); return () => ipcRenderer.removeListener('ai:delta', h); },
   onFsChanged: (fn) => { const h = (_e, evt) => fn(evt); ipcRenderer.on('fs:changed', h); return () => ipcRenderer.removeListener('fs:changed', h); },
   // Open a URL in the user's default browser (the "external browser" button).

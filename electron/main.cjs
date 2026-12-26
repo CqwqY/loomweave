@@ -187,6 +187,45 @@ ipcHandle('ai:saveSettings', (partial) => {
   fs.writeFileSync(AI_SETTINGS_FILE(), JSON.stringify(next, null, 2), 'utf8');
   return publicAISettings(next);
 });
+// Per-workspace AI conversation store: one entry per workspace root under
+// userData/ai-sessions.json. Switching working directories or restarting the
+// app restores each project's own transcript and model history; nothing is
+// written into the project folder. Settings stay user-level (above).
+const AI_SESSIONS_FILE = () => path.join(app.getPath('userData'), 'ai-sessions.json');
+const AI_SESSIONS_MAX = 200;
+function readAISessions() {
+  try {
+    const o = JSON.parse(fs.readFileSync(AI_SESSIONS_FILE(), 'utf8'));
+    return o && typeof o === 'object' && !Array.isArray(o) ? o : {};
+  } catch { return {}; }
+}
+function aiSessionKey(root) {
+  const s = String(root || '').trim();
+  if (!s) throw new Error('缺少工作目录');
+  return path.resolve(s);
+}
+ipcHandle('ai:getSession', (root) => {
+  const key = aiSessionKey(root);
+  const s = readAISessions()[key];
+  return s && typeof s === 'object' ? s : null;
+});
+ipcHandle('ai:saveSession', (root, session) => {
+  const key = aiSessionKey(root);
+  const all = readAISessions();
+  const history = Array.isArray(session?.history) ? session.history : [];
+  const ui = Array.isArray(session?.ui) ? session.ui : [];
+  // Renderer already trims; hard caps here keep the file bounded even if a
+  // future client sends too much.
+  all[key] = { updatedAt: Date.now(), history: history.slice(-400), ui: ui.slice(-200) };
+  const keys = Object.keys(all);
+  if (keys.length > AI_SESSIONS_MAX) {
+    keys.sort((a, b) => (all[a]?.updatedAt || 0) - (all[b]?.updatedAt || 0));
+    for (const old of keys.slice(0, keys.length - AI_SESSIONS_MAX)) delete all[old];
+  }
+  fs.mkdirSync(path.dirname(AI_SESSIONS_FILE()), { recursive: true });
+  fs.writeFileSync(AI_SESSIONS_FILE(), JSON.stringify(all), 'utf8');
+  return { updatedAt: all[key].updatedAt };
+});
 // Shared model call: OpenAI-compatible /chat/completions, optional tools and
 // optional SSE streaming (deltas are pushed to the renderer as 'ai:delta').
 const AGENT_SYSTEM = '你可以调用工具查看与修改工作目录中的文件：list_files 列目录，read_file 读文件，search_code 搜索代码，open_file 在编辑器打开并跳转。修改代码必须调用 edit_file 或 write_file，宿主会弹窗请求用户许可；用户拒绝后不要重复尝试同一修改。回答用中文、简洁。引用代码位置一律写成 相对路径:行号（例如 src/main.js:42），不要用 Markdown 链接包裹，编辑器会自动把它渲染成可点击的跳转卡片；需要直接带用户去看某处时调用 open_file。';
