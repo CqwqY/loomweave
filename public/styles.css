@@ -240,9 +240,19 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 /* Code editor = coloured layer underneath + transparent textarea on top for
    input. Both layers share font, padding and line-height so glyphs overlap
    exactly; the textarea only paints the caret and selection. */
-.code-stack { position: relative; flex: 1; min-height: 0; }
+.code-stack { position: relative; flex: 1; min-height: 0; --gutter-w: 48px; }
+.code-gutter {
+  position: absolute; top: 0; bottom: 0; left: 0; width: var(--gutter-w); overflow: hidden; z-index: 1;
+  background: var(--bg); border-right: 1px solid var(--border); pointer-events: none;
+}
+.code-gutter-inner {
+  padding: 10px 8px 10px 0; font: 13px/1.55 Consolas, "Courier New", monospace; color: var(--dim);
+  text-align: right; user-select: none; will-change: transform; font-variant-numeric: tabular-nums;
+}
+.code-gutter-inner .gl-num { display: block; height: 20.15px; }
+.code-gutter-inner .gl-num.active { color: var(--accent); }
 .code-hl, .code-editor {
-  position: absolute; inset: 0; margin: 0; border: 0; outline: none; padding: 10px 14px;
+  position: absolute; inset: 0; margin: 0; border: 0; outline: none; padding: 10px 14px 10px calc(var(--gutter-w) + 10px);
   font: 13px/1.55 Consolas, "Courier New", monospace; tab-size: 2; white-space: pre;
   overflow: auto; background: transparent;
 }
@@ -747,6 +757,19 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
   linear-gradient(var(--bg2) 1px, transparent 1px) 0 0 / 24px 24px,
   linear-gradient(90deg, var(--bg2) 1px, transparent 1px) 0 0 / 24px 24px, var(--bg); cursor: default; }
 .graph-canvas.panning { cursor: grabbing; }
+.graph-error {
+  position: absolute; left: 50%; top: 42%; transform: translate(-50%, -50%); z-index: 5;
+  width: min(520px, 86%); padding: 14px 16px; border: 1px solid var(--err); border-radius: 8px;
+  background: var(--bg2); color: var(--fg); font-size: 12px; line-height: 1.6;
+  box-shadow: 0 8px 28px rgba(0,0,0,.55);
+}
+.graph-error.hidden { display: none; }
+.graph-error .ge-title { color: var(--err); font-weight: 600; font-size: 13px; margin-bottom: 4px; }
+.graph-error .ge-msg { color: var(--fg); word-break: break-word; }
+.graph-error .ge-raw { color: var(--dim); font: 11px Consolas, monospace; margin-top: 4px; word-break: break-all; }
+.graph-error .ge-btns { margin-top: 10px; display: flex; gap: 6px; flex-wrap: wrap; }
+.graph-error .ge-btns button { font-size: 11px; padding: 3px 10px; border: 1px solid var(--border2); border-radius: 5px; color: var(--fg); background: var(--bg3); cursor: pointer; }
+.graph-error .ge-btns button:hover { border-color: var(--accent); color: var(--accent); }
 .graph-canvas.wiring { cursor: crosshair; }
 #graph-svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; overflow: visible; }
 .graph-edge { fill: none; stroke: #d0d0d0; stroke-width: 1.6; pointer-events: stroke; cursor: pointer; }
@@ -914,6 +937,8 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .ai-md pre code { background: none; padding: 0; }
 .ai-md blockquote { border-left: 2px solid var(--pending); padding-left: 8px; color: var(--muted); margin: 4px 0; }
 .ai-md a { color: var(--pending); }
+.ai-md a.ai-jump { color: var(--accent); text-decoration: none; border-bottom: 1px dashed var(--accent); font-family: Consolas, monospace; font-size: 11px; cursor: pointer; }
+.ai-md a.ai-jump:hover { color: var(--fg); border-bottom-color: var(--fg); }
 .ai-cards { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
 .ai-card { border: 1px solid var(--border2); background: var(--bg); border-radius: 7px; padding: 5px 7px; display: flex; flex-direction: column; gap: 4px; max-width: 100%; }
 .ai-card-title { font: 10px/1.4 Consolas, monospace; color: var(--muted); }
@@ -930,6 +955,8 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .ai-steps { margin-top: 4px; display: flex; flex-direction: column; gap: 2px; }
 .ai-step { font: 10px/1.5 Consolas, monospace; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ai-step::before { content: "\00b7 "; color: var(--pending); }
+.ai-step.jumpable { cursor: pointer; }
+.ai-step.jumpable:hover { color: var(--accent); text-decoration: underline; }
 .ai-approve { margin-top: 6px; border: 1px solid var(--warn); border-radius: 8px; padding: 6px 8px; background: var(--bg); display: flex; flex-direction: column; gap: 5px; }
 .ai-approve-title { font-size: 11px; color: var(--warn); }
 .ai-approve-diff { font: 10px/1.45 Consolas, monospace; color: var(--muted); white-space: pre-wrap; max-height: 84px; overflow: auto; user-select: text; }

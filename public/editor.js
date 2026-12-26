@@ -1361,6 +1361,37 @@ function renderHighlight() {
   pre.innerHTML = lang ? HL.highlight(ta.value, lang) + '\n' : escapeHtml(ta.value) + '\n';
   pre.scrollTop = ta.scrollTop;
   pre.scrollLeft = ta.scrollLeft;
+  renderGutter();
+}
+
+// Line-number gutter for the code editor. Fixed column on the left; the
+// numbers scroll vertically in lockstep with the textarea (horizontal scroll
+// slides under the opaque gutter, the gutter itself never moves sideways).
+let gutterCount = -1;
+function renderGutter() {
+  const inner = document.getElementById('code-gutter-inner');
+  const ta = codeEl();
+  if (!inner || !ta) return;
+  const n = Math.max(1, ta.value.split('\n').length);
+  if (n !== gutterCount) {
+    gutterCount = n;
+    let html = '';
+    for (let i = 1; i <= n; i++) html += '<span class="gl-num">' + i + '</span>';
+    inner.innerHTML = html;
+    const w = Math.max(44, String(n).length * 8 + 22);
+    const stack = inner.parentElement.parentElement;
+    if (stack) stack.style.setProperty('--gutter-w', w + 'px');
+    updateGutterActive();
+  }
+  inner.style.transform = 'translateY(' + (-(ta.scrollTop || 0)) + 'px)';
+}
+function updateGutterActive() {
+  const inner = document.getElementById('code-gutter-inner');
+  const ta = codeEl();
+  if (!inner || !ta) return;
+  const line = ta.value.slice(0, ta.selectionStart).split('\n').length;
+  const nums = inner.children;
+  for (let i = 0; i < nums.length; i++) nums[i].classList.toggle('active', i + 1 === line);
 }
 
 async function openFile(path, { activate = true } = {}) {
@@ -1528,6 +1559,7 @@ function updateCursor() {
   const upto = ta.value.slice(0, ta.selectionStart);
   const lines = upto.split('\n');
   document.getElementById('ed-cursor').textContent = `行 ${lines.length}, 列 ${lines[lines.length - 1].length + 1}`;
+  updateGutterActive();
 }
 
 function wireEditor() {
@@ -1548,6 +1580,8 @@ function wireEditor() {
   ta.addEventListener('scroll', () => {
     const pre = hlEl();
     if (pre) { pre.scrollTop = ta.scrollTop; pre.scrollLeft = ta.scrollLeft; }
+    const inner = document.getElementById('code-gutter-inner');
+    if (inner) inner.style.transform = 'translateY(' + (-(ta.scrollTop || 0)) + 'px)';
   });
   ta.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveActiveTab(); }
@@ -3189,6 +3223,10 @@ function renderMarkdownMd(src) {
     h = h.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     h = h.replace(/(^|\s)\*([^*]+)\*/g, '$1<em>$2</em>');
     h = h.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    // `path/file.js:42` references become jump links; click is delegated on
+    // #ai-messages so it also works mid-stream when the HTML is swapped.
+    h = h.replace(/(^|[\s(（\[「])((?:[\w.@\-]+\/)*[\w.@\-]+\.(?:m?js|cjs|tsx?|jsx|json|css|html?|glsl|vert|frag|md|ya?ml|txt|sh|py)):(\d+)(?::\d+)?/g,
+      '$1<a href="#" class="ai-jump" data-path="$2" data-line="$3">$2:$3</a>');
     return h;
   };
   const closeList = () => { if (listType) { out.push(listType === 'ul' ? '</ul>' : '</ol>'); listType = null; } };
@@ -3233,8 +3271,32 @@ async function insertCodeIntoEditor(code, replace) {
   toast(replace ? '已替换选区并保存' : '已插入代码并保存');
 }
 let capsuleQuestion = '';
+// File:line references in an AI reply, first occurrence each, capped — each
+// becomes a jump card under the message.
+function collectJumpRefs(md) {
+  const refs = [], seen = new Set();
+  const re = /((?:[\w.@\-]+\/)*[\w.@\-]+\.(?:m?js|cjs|tsx?|jsx|json|css|html?|glsl|vert|frag|md|ya?ml|txt|sh|py)):(\d+)/g;
+  let m;
+  while ((m = re.exec(String(md || '')))) {
+    const path = m[1].replace(/^\.\//, '');
+    const key = path + ':' + m[2];
+    if (seen.has(key)) continue;
+    seen.add(key);
+    refs.push({ path, line: Number(m[2]) });
+    if (refs.length >= 6) break;
+  }
+  return refs;
+}
 function renderAIActionCards(reply, ctx) {
   const cards = [];
+  for (const ref of collectJumpRefs(reply)) {
+    const t = tabs.get(ref.path) || [...tabs.entries()].find(([k]) => k.replace(/^\.\//, '') === ref.path)?.[1];
+    const lineText = t ? String(t.text.split('\n')[ref.line - 1] ?? '').trim().slice(0, 56) : '';
+    cards.push({
+      title: `${ref.path}:${ref.line}${lineText ? '  ' + lineText : ''}`,
+      btns: [{ label: `跳到第 ${ref.line} 行`, run: () => jumpToCodeLine(ref.line, ref.path) }]
+    });
+  }
   for (const b of collectCodeBlocks(reply)) {
     const n = b.code.split('\n').length;
     const btns = [{ label: '插入到光标处', run: () => insertCodeIntoEditor(b.code, false) }];
@@ -3274,8 +3336,7 @@ function renderAIActionCards(reply, ctx) {
   return box;
 }
 function appendAIMessage(role, text) {
-  const box = document.getElementById('ai-messages');
-  if (!box) return null;
+  const box = document.getElementById('ai-messages');  if (!box) return null;
   const wrap = document.createElement('div');
   wrap.className = 'ai-msg ' + role;
   const head = document.createElement('div');
@@ -3295,6 +3356,14 @@ function appendAIMessage(role, text) {
   box.scrollTop = box.scrollHeight;
   return body;
 }
+// Delegated clicks in the AI transcript: inline file:line links and tool
+// step rows that carry a file location both jump the editor there.
+document.getElementById('ai-messages')?.addEventListener('click', (e) => {
+  const link = e.target.closest?.('a.ai-jump');
+  if (link) { e.preventDefault(); jumpToCodeLine(Number(link.dataset.line) || 1, link.dataset.path); return; }
+  const step = e.target.closest?.('.ai-step[data-path]');
+  if (step) jumpToCodeLine(Number(step.dataset.line) || 1, step.dataset.path);
+});
 async function loadAISettings() {
   const r = await lw().aiGetSettings().catch(() => null);
   if (!r?.ok) return null;
@@ -3628,7 +3697,17 @@ async function runAgentTool(name, args, wrap) {
   const step = addAgentStep(wrap, toolStepLabel(name, args));
   try {
     const out = await executeAgentTool(name, args);
-    if (step) step.textContent = toolStepLabel(name, args) + (out.summary ? ' → ' + out.summary : '');
+    if (step) {
+      step.textContent = toolStepLabel(name, args) + (out.summary ? ' → ' + out.summary : '');
+      const p = String(args?.path || '').replace(/^\.\//, '');
+      if (p && ['read_file', 'open_file', 'edit_file', 'write_file'].includes(name)) {
+        const line = Math.max(1, Number(args?.line || args?.start_line) || 1);
+        step.dataset.path = p;
+        step.dataset.line = String(line);
+        step.classList.add('jumpable');
+        step.title = `点击跳转到 ${p}:${line}`;
+      }
+    }
     return out.text;
   } catch (err) {
     const msg = '工具失败: ' + (err?.message || err);
@@ -4217,6 +4296,7 @@ function setGraphMode(mode) {
   for (const id of ['graph-add', 'graph-del']) document.getElementById(id).classList.toggle('hidden', mode !== 'free');
   if (mode === 'free') {
     codeCanvas = null;
+    renderGraphError(null);
     ensureFreeCanvas();
     const stat = document.getElementById('graph-stat');
     if (stat) stat.textContent = graph.nodes.size + ' 节点 / ' + graph.edges.size + ' 连线';
@@ -4283,6 +4363,42 @@ function scheduleCodeGraphRefresh() {
   }, 350);
 }
 
+// Translate the common acorn messages so a syntax error is readable in the
+// graph panel instead of a blank canvas.
+function explainParseError(msg) {
+  const map = [
+    [/^Unexpected character '(.+)'/, (m) => `无法识别的字符「${m[1]}」：这里不是合法的 JavaScript（常见于把说明文字或聊天内容粘进了代码）`],
+    [/^Unexpected token\b/, (m) => '意外的符号：语法在这里不完整'],
+    [/^Unterminated string constant/, () => '字符串没有闭合（缺少结束引号）'],
+    [/^Unterminated template/, () => '模板字符串没有闭合（缺少反引号）'],
+    [/^Unterminated comment/, () => '注释没有闭合（缺少 */）'],
+    [/^Unexpected end of input/, () => '代码意外结束：少了右括号或花括号'],
+    [/^Identifier '(.+)' has already been declared/, (m) => `标识符「${m[1]}」重复声明`]
+  ];
+  for (const [re, fn] of map) { const m = re.exec(msg); if (m) return fn(m); }
+  return msg;
+}
+
+function renderGraphError(err) {
+  const box = document.getElementById('graph-error');
+  if (!box) return;
+  if (!err) { box.classList.add('hidden'); box.textContent = ''; return; }
+  box.textContent = '';
+  const file = baseName(err.file || codeGraph.file || '') || '当前文件';
+  const add = (cls, text) => { const d = newEl('div', cls, text); box.appendChild(d); return d; };
+  const where = err.line ? `第 ${err.line} 行${err.col ? ' 第 ' + err.col + ' 列' : ''}` : '';
+  add('ge-title', `无法生成代码图：${file}${where ? ' ' + where : ''} 有语法错误`);
+  add('ge-msg', explainParseError(err.message));
+  add('ge-raw', err.message);
+  if (err.line) {
+    const btns = add('ge-btns', '');
+    const go = newEl('button', '', `跳到第 ${err.line} 行`);
+    go.onclick = () => jumpToCodeLine(err.line, err.file || codeGraph.file);
+    btns.appendChild(go);
+  }
+  box.classList.remove('hidden');
+}
+
 function loadCodeGraph() {
   const cc = ensureCodeCanvas();
   loadLexiconFile();
@@ -4290,6 +4406,7 @@ function loadCodeGraph() {
   if (!t) {
     codeGraph = { file: null, mode: 'functions', fnId: null, data: { nodes: [], edges: [] }, src: '' };
     cc.setData(codeGraph.data, 'functions');
+    renderGraphError(null);
     renderGraphCrumb();
     return;
   }
@@ -4315,8 +4432,11 @@ function loadCodeGraph() {
     codeGraph.data = buildFunctionGraph(src, { lex: projectLexicon() });
     cc.setData(codeGraph.data, 'functions');
     if (entering) cc.fit();
+    renderGraphError(null);
   } catch (err) {
     log('代码解析失败: ' + err.message, 'err');
+    const m = /\((\d+):(\d+)\)\s*$/.exec(String(err?.message || ''));
+    renderGraphError({ file: activeTab, message: String(err?.message || err), line: m ? Number(m[1]) : 0, col: m ? Number(m[2]) : 0 });
     codeGraph.data = { nodes: [], edges: [] };
     cc.setData(codeGraph.data, 'functions');
   }

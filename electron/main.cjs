@@ -189,7 +189,7 @@ ipcHandle('ai:saveSettings', (partial) => {
 });
 // Shared model call: OpenAI-compatible /chat/completions, optional tools and
 // optional SSE streaming (deltas are pushed to the renderer as 'ai:delta').
-const AGENT_SYSTEM = '你可以调用工具查看与修改工作目录中的文件：list_files 列目录，read_file 读文件，search_code 搜索代码，open_file 在编辑器打开并跳转。修改代码必须调用 edit_file 或 write_file，宿主会弹窗请求用户许可；用户拒绝后不要重复尝试同一修改。回答用中文、简洁，引用文件用相对路径与行号。';
+const AGENT_SYSTEM = '你可以调用工具查看与修改工作目录中的文件：list_files 列目录，read_file 读文件，search_code 搜索代码，open_file 在编辑器打开并跳转。修改代码必须调用 edit_file 或 write_file，宿主会弹窗请求用户许可；用户拒绝后不要重复尝试同一修改。回答用中文、简洁。引用代码位置一律写成 相对路径:行号（例如 src/main.js:42），不要用 Markdown 链接包裹，编辑器会自动把它渲染成可点击的跳转卡片；需要直接带用户去看某处时调用 open_file。';
 function aiApiMessage(m) {
   if (m.role === 'tool') return { role: 'tool', tool_call_id: m.tool_call_id, content: String(m.content ?? '') };
   if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
