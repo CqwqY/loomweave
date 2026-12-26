@@ -93,7 +93,9 @@ canvas.addEventListener('pointerdown', (e) => {
     dragging = { kind: e.shiftKey ? 'pan' : 'orbit', x: e.clientX, y: e.clientY };
     canvas.setPointerCapture(e.pointerId);
   } else if (e.button === 0 && !e.altKey) {
-    pick(e);
+    // TransformControls handles the gizmo on the same canvas; defer our own
+    // scene pick until after it decides whether this press grabbed an axis.
+    setTimeout(() => { if (!transformControls.dragging) pick(e); }, 0);
   }
 });
 canvas.addEventListener('pointermove', (e) => {
@@ -420,6 +422,51 @@ function placeLiveGizmo(pos) {
   liveGizmo.visible = state.mode === 'edit';
 }
 
+// ---- edit-mode transform gizmo: official Three.js TransformControls -------------
+// Standard translate arrows / rotate rings / scale handles. The helper keeps
+// a constant screen size regardless of camera zoom (three.js standard scheme).
+const transformControls = new TransformControls(camera, canvas);
+transformControls.setSize(1.2);
+scene.add(transformControls.getHelper());
+transformControls.addEventListener('dragging-changed', (e) => {
+  if (e.value) doc.beginAction('gizmo-' + transformControls.mode);
+  else {
+    doc.endAction();
+    rebuildViews();
+    frameSelection(viewObjects.get(state.selected));
+    syncEditGizmo();
+  }
+});
+transformControls.addEventListener('objectChange', () => {
+  const id = state.selected;
+  const ent = doc.entities.get(id), obj = viewObjects.get(id);
+  if (!ent || !obj || obj !== transformControls.object) return;
+  const r = (n) => +n.toFixed(3);
+  doc.setTransform(id, 'position', [r(obj.position.x), r(obj.position.y), r(obj.position.z)]);
+  doc.setTransform(id, 'rotation', [r(obj.rotation.x), r(obj.rotation.y), r(obj.rotation.z)]);
+  doc.setTransform(id, 'scale', [r(obj.scale.x), r(obj.scale.y), r(obj.scale.z)]);
+  frameSelection(obj);
+  renderInspector();
+});
+function syncEditGizmo() {
+  const id = state.selected;
+  const ent = id && doc.entities.get(id);
+  const obj = id && viewObjects.get(id);
+  const show = !!obj && !ent.live && !live.mounted && state.mode === 'edit'
+    && state.view === 'viewport' && document.getElementById('preview-host').classList.contains('hidden');
+  if (transformControls.camera !== camera) transformControls.camera = camera;
+  transformControls.enabled = show;
+  transformControls.getHelper().visible = show;
+  if (show) {
+    if (transformControls.object !== obj) transformControls.attach(obj);
+    transformControls.setMode(state.gizmo === 'rect' ? 'scale' : state.gizmo);
+    transformControls.showX = true;
+    transformControls.showY = state.gizmo !== 'rect';
+    transformControls.showZ = true;
+  } else if (transformControls.object) {
+    transformControls.detach();
+  }
+}
 // In-app replacement for window.prompt(), which Electron 45 removed
 // ("prompt() is not supported"). Resolves to the trimmed string, or null when
 // cancelled. The main window owns it; a torn-out panel that needs a name gets
@@ -625,6 +672,7 @@ function select(id) {
   }
   renderInspector();
   renderTree();
+  syncEditGizmo();
 }
 
 // ---- hierarchy tree -------------------------------------------------------------
@@ -1944,7 +1992,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   if (document.querySelector('.popover')) { closePopover(); return; }
   if (!document.getElementById('ai-settings-modal').classList.contains('hidden')) closeAISettings();
-  else if (!document.getElementById('ai-drawer').classList.contains('hidden')) toggleAIDrawer(false);
+  else if (!document.getElementById('ai-capsule').classList.contains('hidden')) toggleAICapsule(false);
 });
 
 // ---- window system (Blender-style tear-out into real OS windows) ---------------
@@ -3001,7 +3049,7 @@ function initProjectHome() {
     if (!url) return toast('没有可运行的项目地址');
     lw().openExternal(url);
   };
-  document.getElementById('ai-copilot-entry').onclick = () => toggleAIDrawer();
+  document.getElementById('ai-copilot-entry').onclick = () => toggleAICapsule();
   document.getElementById('res-select').onchange = (e) => {
     renderScale = Number(e.target.value) || 0.75;
     applyRenderScale();
@@ -3098,7 +3146,7 @@ function schedulePreviewLayout(force) { clearTimeout(previewLayoutTimer); previe
 // (the editor still owns all state; the project page keeps running). Every
 // overlay opener/closer calls pushOverlayState().
 function pushOverlayState() { schedulePreviewLayout(true); }
-function domOverlayOpen() { return !!document.querySelector('.modal-mask, .modal-backdrop:not(.hidden), .popover, .ai-drawer:not(.hidden), #ctx-menu:not(.hidden)'); }
+function domOverlayOpen() { return !!document.querySelector('.modal-mask, .modal-backdrop:not(.hidden), .popover, #ai-capsule:not(.hidden), #ctx-menu:not(.hidden)'); }
 async function layoutPreview() {
   const running = live.mounted;
   if (!running || !lw()?.previewBounds) return;
@@ -3126,7 +3174,106 @@ new ResizeObserver(() => schedulePreviewLayout()).observe(document.getElementByI
 // ---- built-in AI assistant (OpenAI-compatible, alongside MCP) --------------------------
 let aiSettings = null;
 
-function appendAIMessage(role, text) {
+function escapeMdHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+// Safe Markdown subset: headings, lists, quotes, fenced/inline code, bold,
+// italic and http(s) links. All text is escaped before wrapping in tags.
+function renderMarkdownMd(src) {
+  const lines = String(src || '').replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  let inCode = false, codeLang = '', codeLines = [], listType = null;
+  const inline = (s) => {
+    let h = escapeMdHtml(s);
+    h = h.replace(/`([^`]+)`/g, '<code>$1</code>');
+    h = h.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    h = h.replace(/(^|\s)\*([^*]+)\*/g, '$1<em>$2</em>');
+    h = h.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    return h;
+  };
+  const closeList = () => { if (listType) { out.push(listType === 'ul' ? '</ul>' : '</ol>'); listType = null; } };
+  for (const line of lines) {
+    if (/^```/.test(line)) {
+      if (!inCode) { closeList(); inCode = true; codeLang = line.slice(3).trim(); codeLines = []; }
+      else { inCode = false; out.push('<pre><code data-lang="' + escapeMdHtml(codeLang) + '">' + escapeMdHtml(codeLines.join('\n')) + '</code></pre>'); }
+      continue;
+    }
+    if (inCode) { codeLines.push(line); continue; }
+    if (/^\s*$/.test(line)) { closeList(); continue; }
+    let m;
+    if ((m = line.match(/^(#{1,3})\s+(.*)$/))) { closeList(); out.push('<h' + m[1].length + '>' + inline(m[2]) + '</h' + m[1].length + '>'); continue; }
+    if ((m = line.match(/^\s*[-*+]\s+(.*)$/))) { if (listType !== 'ul') { closeList(); out.push('<ul>'); listType = 'ul'; } out.push('<li>' + inline(m[1]) + '</li>'); continue; }
+    if ((m = line.match(/^\s*\d+[.)]\s+(.*)$/))) { if (listType !== 'ol') { closeList(); out.push('<ol>'); listType = 'ol'; } out.push('<li>' + inline(m[1]) + '</li>'); continue; }
+    if ((m = line.match(/^>\s?(.*)$/))) { closeList(); out.push('<blockquote>' + inline(m[1]) + '</blockquote>'); continue; }
+    closeList();
+    out.push('<p>' + inline(line) + '</p>');
+  }
+  closeList();
+  if (inCode) out.push('<pre><code>' + escapeMdHtml(codeLines.join('\n')) + '</code></pre>');
+  return out.join('');
+}
+function collectCodeBlocks(md) {
+  const blocks = [];
+  const re = /```([^\n]*)\n([\s\S]*?)```/g;
+  let m;
+  while ((m = re.exec(String(md || '')))) blocks.push({ lang: m[1].trim(), code: m[2].replace(/\n$/, '') });
+  return blocks;
+}
+async function insertCodeIntoEditor(code, replace) {
+  if (!activeTab) { toast('先打开一个代码文件'); return; }
+  const ta = codeEl(), t = tabs.get(activeTab);
+  if (!t) return;
+  t.text = ta.value;
+  const s = ta.selectionStart, e = replace ? ta.selectionEnd : ta.selectionStart;
+  ta.value = ta.value.slice(0, s) + code + ta.value.slice(e);
+  ta.setSelectionRange(s + code.length, s + code.length);
+  t.text = ta.value; t.dirty = true;
+  renderTabs(); renderHighlight(); updateCursor(); renderAskMarks();
+  await flushTab(activeTab);
+  toast(replace ? '已替换选区并保存' : '已插入代码并保存');
+}
+let capsuleQuestion = '';
+function renderAIActionCards(reply, ctx) {
+  const cards = [];
+  for (const b of collectCodeBlocks(reply)) {
+    const n = b.code.split('\n').length;
+    const btns = [{ label: '插入到光标处', run: () => insertCodeIntoEditor(b.code, false) }];
+    if (n <= 60) btns.push({ label: '替换选区', run: () => insertCodeIntoEditor(b.code, true) });
+    btns.push({ label: '复制', run: () => { navigator.clipboard?.writeText(b.code).then(() => toast('已复制')); } });
+    cards.push({ title: `代码块 ${b.lang || 'text'} · ${n} 行`, btns });
+  }
+  if (ctx.kind === 'code-selection') {
+    cards.push({ title: `源码标记 · ${ctx.path}:${ctx.line}`, btns: [
+      { label: '插入 @lw:ask 标记', run: () => insertAskMark(capsuleQuestion || '针对选区提问') },
+      { label: '跳转到选区', run: () => jumpToCodeLine(ctx.line, ctx.path) }
+    ] });
+  } else if (ctx.kind === 'graph-node') {
+    cards.push({ title: '节点图卡片', btns: [{ label: '定位卡片', run: () => {
+      setView('graph');
+      if (graphMode === 'code') codeCanvas?.focus(ctx.nodeId); else graphCanvas?.focus?.(ctx.nodeId);
+    } }] });
+  } else if (ctx.kind === 'scene-node') {
+    cards.push({ title: '场景节点', btns: [{ label: '选中节点', run: () => { setView('viewport'); select(ctx.entityId); } }] });
+  } else if (ctx.kind === 'ui-node') {
+    cards.push({ title: '页面 DOM UI', btns: [{ label: '选中 UI', run: () => selectUI(ctx.uid) }] });
+  }
+  if (!cards.length) return null;
+  const box = document.createElement('div');
+  box.className = 'ai-cards';
+  for (const c of cards) {
+    const card = document.createElement('div'); card.className = 'ai-card';
+    const t = document.createElement('div'); t.className = 'ai-card-title'; t.textContent = c.title;
+    const row = document.createElement('div'); row.className = 'ai-card-btns';
+    for (const b of c.btns) {
+      const btn = document.createElement('button'); btn.type = 'button'; btn.textContent = b.label;
+      btn.onclick = () => Promise.resolve(b.run()).catch((err) => toast('操作失败: ' + (err?.message || err)));
+      row.appendChild(btn);
+    }
+    card.append(t, row); box.appendChild(card);
+  }
+  return box;
+}
+function appendAIMessage(role, text, ctx) {
   const box = document.getElementById('ai-messages');
   if (!box) return null;
   if (box.querySelector('.empty')) box.innerHTML = '';
@@ -3134,10 +3281,14 @@ function appendAIMessage(role, text) {
   wrap.className = 'ai-msg ' + role;
   const head = document.createElement('div');
   head.className = 'ai-msg-role';
-  head.textContent = role === 'user' ? '我' : role === 'err' ? '错误' : 'AI';
+  head.textContent = role === 'user' ? '我' : role === 'err' ? '错误' : '辅助 AI';
   const body = document.createElement('div');
-  body.textContent = text;
+  body.className = role === 'assistant' ? 'ai-md' : '';
+  if (role === 'assistant') body.innerHTML = renderMarkdownMd(text);
+  else body.textContent = text;
   wrap.append(head, body);
+  const cards = role === 'assistant' && ctx ? renderAIActionCards(text, ctx) : null;
+  if (cards) wrap.appendChild(cards);
   box.appendChild(wrap);
   box.scrollTop = box.scrollHeight;
   return body;
@@ -3146,7 +3297,7 @@ async function loadAISettings() {
   const r = await lw().aiGetSettings().catch(() => null);
   if (!r?.ok) return null;
   aiSettings = r.value;
-  const tag = document.getElementById('ai-drawer-model');
+  const tag = document.getElementById('ai-capsule-model');
   if (tag) tag.textContent = `${aiSettings.model}${aiSettings.hasKey ? '' : ' (未配置密钥)'}`;
   return aiSettings;
 }
@@ -3177,17 +3328,59 @@ async function saveAISettings(clearKey = false) {
   });
   if (!r?.ok) { toast('设置保存失败: ' + (r?.error || '')); return null; }
   aiSettings = r.value;
-  const tag = document.getElementById('ai-drawer-model');
+  const tag = document.getElementById('ai-capsule-model');
   if (tag) tag.textContent = `${aiSettings.model}${aiSettings.hasKey ? '' : ' (未配置密钥)'}`;
   closeAISettings();
   toast('辅助 AI 设置已保存');
   return aiSettings;
 }
-function toggleAIDrawer(force) {
-  const el = document.getElementById('ai-drawer');
+// Automatically match what the user is pointing at when Ctrl+K is pressed:
+// code selection > node-graph card > code file > scene node > DOM UI.
+function matchAIContext() {
+  if (state.view === 'code' && activeTab) {
+    const ta = codeEl();
+    const s = ta.selectionStart, e = ta.selectionEnd;
+    if (s !== e) {
+      const sel = ta.value.slice(s, e);
+      const l1 = ta.value.slice(0, s).split('\n').length;
+      const l2 = ta.value.slice(0, e).split('\n').length;
+      return { kind: 'code-selection', label: `代码选区 ${activeTab}:${l1}-${l2} (${sel.length} 字)`, detail: sel.slice(0, 2000), path: activeTab, line: l1, endLine: l2 };
+    }
+  }
+  if (state.view === 'graph') {
+    const isCode = graphMode === 'code';
+    const cg = isCode ? codeCanvas : graphCanvas;
+    const ref = cg?.selected;
+    const id = typeof ref === 'string' ? ref : (ref?.id || null);
+    const list = isCode ? (codeCanvas?.data?.nodes || []) : (graph.data?.nodes || []);
+    const node = id && list.find((n) => n.id === id);
+    if (node) return { kind: 'graph-node', label: `节点图卡片「${node.name || node.label || node.title || node.text || node.code || id}」`, detail: JSON.stringify(node).slice(0, 2000), nodeId: id };
+    if (id) return { kind: 'graph-node', label: `节点图卡片「${id}」`, detail: JSON.stringify(ref).slice(0, 2000), nodeId: id };
+  }
+  if (state.view === 'code' && activeTab) {
+    const ta = codeEl();
+    const line = ta.value.slice(0, ta.selectionStart).split('\n').length;
+    return { kind: 'code-file', label: `代码文件 ${activeTab}:${line}`, detail: '' };
+  }
+  if (state.selected && doc.entities.has(state.selected)) {
+    const e = doc.entities.get(state.selected);
+    return { kind: 'scene-node', label: `场景节点「${e.name}」`, detail: JSON.stringify(e.transform), entityId: e.id };
+  }
+  if (state.uiSelected && liveUI.desc) {
+    return { kind: 'ui-node', label: `页面 UI ${uiDescLabel(liveUI.desc)}`, detail: JSON.stringify(liveUI.desc), uid: state.uiSelected };
+  }
+  return { kind: 'none', label: '未选中内容（自动附带工作目录上下文）', detail: '' };
+}
+function toggleAICapsule(force) {
+  const el = document.getElementById('ai-capsule');
   const show = force === undefined ? el.classList.contains('hidden') : !!force;
   el.classList.toggle('hidden', !show);
-  if (show) { renderAIContext(); setTimeout(() => document.getElementById('ai-input')?.focus(), 0); }
+  if (show) {
+    const ctx = matchAIContext();
+    const tag = document.getElementById('ai-capsule-match');
+    if (tag) { tag.textContent = ctx.label; tag.title = ctx.label; }
+    setTimeout(() => document.getElementById('ai-input')?.focus(), 0);
+  }
   pushOverlayState();
 }
 function aiSelection() {
@@ -3198,55 +3391,46 @@ function aiSelection() {
   return { path: activeTab, line, selected: s !== e ? ta.value.slice(s, e).slice(0, 2000) : '' };
 }
 function renderAIContext() {
-  const el = document.getElementById('ai-ctx');
-  if (!el) return;
-  const parts = [];
-  if (fileState.dir) parts.push('目录 ' + shortDir(fileState.dir));
-  if (activeTab) parts.push('文件 ' + activeTab);
-  const sel = aiSelection();
-  if (sel) parts.push(sel.selected ? `行 ${sel.line} 选区 ${sel.selected.length} 字` : `行 ${sel.line}`);
-  if (state.selected) parts.push('节点 ' + (doc.entities.get(state.selected)?.name || state.selected));
-  if (state.uiSelected) parts.push('UI ' + uiDescLabel(liveUI.desc));
-  el.textContent = parts.length ? '上下文: ' + parts.join(' | ') : '上下文: 无选中';
-  el.title = el.textContent;
+  const el = document.getElementById('ai-capsule-match');
+  if (el) { const t = matchAIContext().label; el.textContent = t; el.title = t; }
 }
-function buildAIContext() {
+function buildAIContext(ctx = matchAIContext()) {
   const lines = [];
   if (fileState.dir) lines.push('工作目录: ' + fileState.dir);
-  const sel = aiSelection();
-  if (sel) {
-    lines.push(`当前文件: ${sel.path} (光标第 ${sel.line} 行)`);
-    if (sel.selected) lines.push('选中代码:\n```\n' + sel.selected + '\n```');
-  }
-  const e = state.selected && doc.entities.get(state.selected);
-  if (e) lines.push(`选中节点: ${e.name} (${e.id}, ${e.live ? '运行时对象' : '场景实体'}) position=${JSON.stringify(e.transform.position)}`);
-  if (state.uiSelected && liveUI.desc) {
-    const d = liveUI.desc;
-    const loc = (uiSourceMap.get(d.uid) || [])[0];
-    lines.push(`选中页面 UI: ${uiDescLabel(d)} (${d.tag}${d.id ? '#' + d.id : ''}, text="${d.text || ''}")` + (loc ? ` 源码 ${loc.path}:${loc.line}` : ''));
-  }
+  if (ctx.kind === 'code-selection') lines.push(`匹配类型: 代码框选\n文件: ${ctx.path} 行 ${ctx.line}-${ctx.endLine}\n选区内容:\n\`\`\`\n${ctx.detail}\n\`\`\``);
+  else if (ctx.kind === 'graph-node') lines.push(`匹配类型: 节点图卡片\n卡片内容: ${ctx.detail}`);
+  else if (ctx.kind === 'code-file') lines.push(`匹配类型: 代码文件\n当前文件: ${activeTab} (光标第 ${ctx.line || 1} 行)`);
+  else if (ctx.kind === 'scene-node') lines.push(`匹配类型: 场景节点\n节点: ${ctx.label} transform=${ctx.detail}`);
+  else if (ctx.kind === 'ui-node') lines.push(`匹配类型: 页面 DOM UI\n${ctx.label} ${ctx.detail}`);
   const marks = collectAskMarks();
   if (marks.length) lines.push('源码提问标记:\n' + marks.slice(0, 8).map((m) => `${m.path}:${m.line} ${m.text}`).join('\n'));
   return lines.join('\n');
 }
-async function askAI(question) {
-  const ctx = buildAIContext();
+async function askAI(question, ctx = matchAIContext()) {
+  const context = buildAIContext(ctx);
   const messages = [];
-  if (ctx) messages.push({ role: 'user', content: '【当前编辑器上下文】\n' + ctx });
+  if (context) messages.push({ role: 'user', content: '【当前编辑器上下文】\n' + context });
   messages.push({ role: 'user', content: question });
   const r = await lw().aiChat(messages);
   if (!r?.ok) throw new Error(r?.error || 'AI 请求失败');
   return r.value;
 }
-async function sendDrawerQuestion() {
+async function sendCapsuleQuestion() {
   const input = document.getElementById('ai-input');
   const q = input.value.trim();
   if (!q) return;
   input.value = '';
+  capsuleQuestion = q;
+  const ctx = matchAIContext();
   appendAIMessage('user', q);
   const holder = appendAIMessage('assistant', '请求中...');
-  try { holder.textContent = await askAI(q); }
-  catch (err) {
+  try {
+    const reply = await askAI(q, ctx);
+    holder.innerHTML = renderMarkdownMd(reply);
+    const cards = renderAIActionCards(reply, ctx);
+    if (cards) holder.parentElement.appendChild(cards);
+    holder.parentElement.scrollIntoView({ block: 'nearest' });
+  } catch (err) {
     const wrap = holder.parentElement;
     wrap.className = 'ai-msg err';
     wrap.querySelector('.ai-msg-role').textContent = '错误';
@@ -3304,13 +3488,14 @@ function renderAskMarks() {
     box.appendChild(b);
   }
 }
-async function insertAskMark() {
+async function insertAskMark(question) {
   if (!activeTab) { toast('先打开一个代码文件'); return; }
   const ta = codeEl();
   const t = tabs.get(activeTab);
   if (!t) return;
   t.text = ta.value;
-  const q = (document.getElementById('ask-input').value || '').trim().replace(/\s+/g, ' ').slice(0, 120) || '待补充提问';
+  const raw = typeof question === 'string' ? question : (document.getElementById('ask-input').value || '');
+  const q = raw.trim().replace(/\s+/g, ' ').slice(0, 120) || '待补充提问';
   const uid = 'm' + Date.now().toString(36).slice(-4) + Math.random().toString(36).slice(2, 4);
   const line = `${askCommentPrefix(activeTab)} @lw:ask ${uid} ${q}${askCommentSuffix(activeTab)}`;
   const pos = ta.selectionStart;
@@ -3350,14 +3535,14 @@ function initAIAssistant() {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendCodeAsk(); }
   });
   document.getElementById('btn-ai-settings').onclick = openAISettings;
-  document.getElementById('btn-ai-close').onclick = () => toggleAIDrawer(false);
+  document.getElementById('btn-ai-close').onclick = () => toggleAICapsule(false);
   document.getElementById('btn-ai-settings-close').onclick = closeAISettings;
   document.getElementById('btn-ai-settings-cancel').onclick = closeAISettings;
   document.getElementById('btn-ai-settings-save').onclick = () => saveAISettings(false);
   document.getElementById('btn-ai-key-clear').onclick = () => saveAISettings(true);
-  document.getElementById('btn-ai-send').onclick = sendDrawerQuestion;
+  document.getElementById('btn-ai-send').onclick = sendCapsuleQuestion;
   document.getElementById('ai-input').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendDrawerQuestion(); }
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendCapsuleQuestion(); }
   });
   loadAISettings();
 }
@@ -3619,8 +3804,23 @@ document.querySelectorAll('#gizmo-seg button').forEach((b) => {
   b.addEventListener('click', () => {
     state.gizmo = b.dataset.gizmo;
     document.querySelectorAll('#gizmo-seg button').forEach((x) => x.classList.toggle('active', x === b));
+    syncEditGizmo();
   });
 });
+
+(function initViewRail() {
+  const rail = document.getElementById('vp-rail');
+  const btn = document.getElementById('btn-rail-collapse');
+  if (!rail || !btn) return;
+  function setCollapsed(v) {
+    rail.classList.toggle('collapsed', !!v);
+    btn.innerHTML = v ? '&raquo;' : '&laquo;';
+    btn.title = v ? '展开工具栏 (B)' : '折叠工具栏 (B)';
+    try { localStorage.setItem('lw.rail.collapsed', v ? '1' : '0'); } catch {}
+  }
+  btn.onclick = () => setCollapsed(!rail.classList.contains('collapsed'));
+  try { setCollapsed(localStorage.getItem('lw.rail.collapsed') === '1'); } catch {}
+})();
 
 document.querySelectorAll('.view-tab').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view)));
 
@@ -4074,6 +4274,7 @@ window.addEventListener('keydown', (e) => {
   if (inEditor) return;
   const map = { w: 'translate', e: 'rotate', r: 'scale', t: 'rect' };
   if (map[k] && !mod) document.querySelector(`#gizmo-seg [data-gizmo="${map[k]}"]`).click();
+  if (k === 'b' && !mod) document.getElementById('btn-rail-collapse').click();
   if (k === 'f' && state.selected) {
     const o = viewObjects.get(state.selected);
     if (o) {
@@ -4120,6 +4321,7 @@ function loop() {
   loopTimer = null;
   const projectOnScreen = !document.getElementById('preview-host').classList.contains('hidden');
   if (state.view === 'viewport' && !projectOnScreen) {
+    syncEditGizmo();
     renderer.render(scene, camera);
     loopTimer = requestAnimationFrame(loop);
   } else {
@@ -4167,8 +4369,10 @@ bridge.connect();
 // Debug handle for CDP-driven probes (.tmp/*.cjs): module scope is invisible
 // to Runtime.evaluate, so expose the few entry points the probes need.
 window.__lwDebug = { tearOut, dockBack, winState, state, doc, select, WINDOWS, toggleWindowHidden, applyWinLayout, layoutPreview,
-  aiSettings: () => aiSettings, aiContext: buildAIContext, askAI, toggleAIDrawer, openAISettings, saveAISettings,
-  findUISource: (uid) => uiSourceMap.get(uid) || [], askMarks: () => collectAskMarks(), insertAskMark, sendCodeAsk };
+  aiSettings: () => aiSettings, aiContext: buildAIContext, askAI, toggleAICapsule, matchAIContext, renderMarkdownMd,
+  openAISettings, saveAISettings,
+  findUISource: (uid) => uiSourceMap.get(uid) || [], askMarks: () => collectAskMarks(), insertAskMark, sendCodeAsk,
+  transformControls, syncEditGizmo };
 
 // Self-test hook: `index.html?selftest=1` runs a functional check and prints a
 // machine-readable line to the console. Electron main captures it and exits

@@ -28,6 +28,7 @@
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
+.hidden { display: none !important; }
 
 html, body, #app { height: 100%; }
 body {
@@ -161,21 +162,55 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 #viewport-panel { position: relative; }
 #viewport-wrap { position: relative; flex: 1; min-width: 0; min-height: 0; background: #050505; }
 
-.view-toolbar {
-  display: flex; align-items: center; gap: 8px; height: 36px; flex: 0 0 36px; padding: 0 12px;
-  background: var(--bg2); border-bottom: 1px solid var(--border); overflow: hidden;
+/* Vertical icon rail inside the viewport (Blender-style tool strip).
+   The BrowserView starts at x=62px so the rail stays clickable while playing. */
+.vp-rail {
+  position: absolute; left: 8px; top: 8px; bottom: 36px; width: 46px; z-index: 8;
+  display: flex; flex-direction: column; background: #1e1e1e; border: 1px solid #2e2e2e;
+  border-radius: 3px; overflow-x: hidden; overflow-y: auto; scrollbar-width: none;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
 }
-.tool-divider { width: 1px; height: 16px; background: var(--border2); }
-.tool-spacer { flex: 1; }
-.view-tools { display: flex; gap: 4px; }
-.view-tools button { font-size: 12px; padding: 2px 8px; border: 1px solid var(--border); color: var(--muted); }
-.view-tools button:hover { color: var(--fg); border-color: var(--border2); }
-.cam-preset select,
-.res-preset select {
+.vp-rail::-webkit-scrollbar { width: 0; }
+.rail-group { display: flex; flex-direction: column; }
+.rail-btn {
+  flex: 0 0 44px; width: 100%; display: flex; align-items: center; justify-content: center;
+  border: 0; border-bottom: 1px solid #2b2b2b; background: transparent; color: #dcdcdc;
+  cursor: pointer; padding: 0;
+}
+.rail-group:last-child .rail-btn:last-child { border-bottom: 0; }
+.rail-btn svg { width: 24px; height: 24px; fill: currentColor; }
+.rail-btn:hover { background: #2a2a2a; color: #fff; }
+.rail-btn.active { background: #4a72b2; color: #fff; }
+.rail-sep { height: 1px; flex: 0 0 1px; background: #383838; }
+.rail-grow { flex: 1; min-height: 4px; }
+.rail-btn.hidden { display: none; }
+.rail-collapse {
+  flex: 0 0 24px; width: 100%; display: flex; align-items: center; justify-content: center;
+  border: 0; border-bottom: 1px solid #383838; background: #191919; color: #9a9a9a;
+  font-size: 14px; line-height: 1; cursor: pointer;
+}
+.rail-collapse:hover { color: #fff; background: #2a2a2a; }
+.vp-rail.collapsed { width: 18px; }
+.vp-rail.collapsed .rail-group, .vp-rail.collapsed .rail-grow, .vp-rail.collapsed .rail-sep { display: none; }
+.vp-rail.collapsed .rail-collapse { border-bottom: 0; }
+.viewport-float {
+  position: absolute; right: 8px; top: 8px; z-index: 8;
+  display: flex; align-items: center; gap: 6px; padding: 4px 6px;
+  background: rgba(17, 17, 17, 0.92); border: 1px solid var(--border2); border-radius: 3px;
+}
+.float-seg { display: flex; gap: 2px; }
+.viewport-float .float-btn {
+  font: 12px/1.4 "Segoe UI", "Microsoft YaHei", sans-serif;
+  background: var(--bg3); border: 1px solid var(--border); color: var(--muted);
+  padding: 2px 7px; border-radius: 3px; cursor: pointer;
+}
+.viewport-float .float-btn:hover { color: var(--fg); border-color: var(--border2); }
+.viewport-float .float-btn.active { color: var(--fg); border-color: var(--accent); background: var(--accent-dim); }
+.viewport-float select {
   background: var(--bg3); border: 1px solid var(--border); color: var(--fg); font: inherit; font-size: 12px;
   padding: 2px 6px; border-radius: var(--radius);
 }
-.zoom-label { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; min-width: 40px; text-align: right; }
+.viewport-float .zoom-label { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; min-width: 40px; text-align: right; }
 
 /* Code editor pane: tabs on top, textarea + status below. */
 #editor-panel { background: var(--bg); }
@@ -575,13 +610,13 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 /* ---- live project preview + project home ---- */
 .preview-host { position: absolute; inset: 0; display: flex; flex-direction: column; background: #050505; }
 .preview-host.hidden { display: none; }
-.preview-browser-host { position: absolute; inset: 0 0 28px 0; background: #050505; }/* Editor overlay above the running project: DRAWS the selection box + gizmo.
+.preview-browser-host { position: absolute; inset: 0 0 28px 62px; background: #050505; }/* Editor overlay above the running project: DRAWS the selection box + gizmo.
    It never takes pointer events - a BrowserView is an OS layer above the
    editor DOM, so input is relayed from the project page instead (see
    preview-preload.cjs) and handled in onLiveInput(). Bottom left open for
-   the preview bar. */
+   the preview bar; left 62px open for the vertical tool rail. */
 .edit-overlay {
-  position: absolute; left: 0; top: 0; width: 100%; height: calc(100% - 28px);
+  position: absolute; left: 62px; top: 0; width: calc(100% - 62px); height: calc(100% - 28px);
   pointer-events: none; z-index: 2;
 }
 .preview-bar {
@@ -597,7 +632,7 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 #preview-status.err { color: var(--err); }
 
 .project-home {
-  position: absolute; inset: 0; overflow: auto; padding: 32px 36px;
+  position: absolute; inset: 0; overflow: auto; padding: 32px 36px 32px 80px;
   background: var(--bg); color: var(--fg);
 }
 .project-home.hidden { display: none; }
@@ -839,20 +874,55 @@ button.active { background: var(--bg3); color: var(--accent2); border-color: var
 .cg-callback .gtag { font-size: 9px; }
 .cg-chip.inline.value .cg-chip-input { color: var(--warn); max-width: 220px; }
 
-/* ---- AI assistant drawer + settings ---- */
-.ai-drawer { position: fixed; right: 12px; bottom: 12px; width: 390px; max-width: calc(100vw - 24px); height: min(560px, calc(100vh - 70px)); z-index: 60; display: flex; flex-direction: column; background: var(--bg2); border: 1px solid var(--border2); border-radius: 6px; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.6); }
-.ai-drawer.hidden, .modal-backdrop.hidden { display: none; }
+/* ---- AI conversation capsule + settings ---- */
+.ai-capsule {
+  position: fixed; left: 50%; top: 52%; transform: translate(-50%, -50%);
+  width: 460px; max-width: calc(100vw - 24px); min-height: 210px; max-height: min(520px, calc(100vh - 80px));
+  z-index: 70; display: flex; flex-direction: column;
+  background: var(--bg2); border: 1px solid var(--border2); border-radius: 28px;
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.7), 0 0 0 1px rgba(255, 255, 255, 0.03);
+  overflow: hidden;
+}
+.capsule-messages { min-height: 0; max-height: 340px; }
+.modal-backdrop.hidden { display: none; }
+.capsule-head {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 6px; padding: 10px 16px 8px;
+  border-bottom: 1px solid var(--border); background: var(--bg3);
+}
+.capsule-match {
+  flex: 1; min-width: 0; font-size: 11px; color: var(--fg);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.capsule-match::before { content: "匹配 "; color: var(--pending); font-weight: 600; }
+.capsule-head button { font-size: 11px; padding: 1px 7px; border: 1px solid var(--border2); color: var(--muted); border-radius: 999px; }
+.capsule-head button:hover { color: var(--fg); border-color: var(--accent); }
 .ai-model-tag { font: 10px/16px Consolas, monospace; color: var(--muted); }
-.ai-messages { flex: 1; overflow: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; font-size: 12px; }
-.ai-msg { padding: 7px 9px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg3); white-space: pre-wrap; word-break: break-word; line-height: 1.55; user-select: text; }
-.ai-msg.user { border-left: 2px solid var(--accent); }
-.ai-msg.assistant { border-left: 2px solid var(--pending); }
+.ai-messages { flex: 1; overflow: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 9px; font-size: 12px; }
+.ai-msg { padding: 8px 12px; border-radius: 16px; border: 1px solid var(--border); background: var(--bg3); word-break: break-word; line-height: 1.55; user-select: text; }
+.ai-msg.user { border-color: var(--border2); border-radius: 16px 16px 4px 16px; align-self: flex-end; max-width: 88%; }
+.ai-msg.assistant { border-radius: 16px 16px 16px 4px; border-left: 2px solid var(--pending); }
 .ai-msg.err { color: var(--err); border-left: 2px solid var(--err); }
-.ai-msg-role { font-size: 10px; color: var(--dim); margin-bottom: 3px; }
-.ai-compose { border-top: 1px solid var(--border); padding: 8px; display: flex; flex-direction: column; gap: 6px; }
-.ai-ctx { font: 10px/15px Consolas, monospace; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ai-compose textarea { width: 100%; resize: vertical; background: var(--bg); color: var(--fg); border: 1px solid var(--border2); border-radius: 4px; padding: 6px 8px; font: 12px/1.5 "Segoe UI", "Microsoft YaHei", sans-serif; user-select: text; }
+.ai-msg-role { font-size: 10px; color: var(--dim); margin-bottom: 4px; }
+.ai-md > *:first-child { margin-top: 0; }
+.ai-md > *:last-child { margin-bottom: 0; }
+.ai-md p { margin: 0 0 6px; }
+.ai-md h1, .ai-md h2, .ai-md h3 { font-size: 13px; color: var(--fg); margin: 8px 0 4px; }
+.ai-md ul, .ai-md ol { margin: 4px 0 6px; padding-left: 20px; }
+.ai-md code { font: 11px/1.5 Consolas, monospace; background: var(--bg4); padding: 1px 4px; border-radius: 3px; }
+.ai-md pre { margin: 6px 0; padding: 8px 10px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; overflow: auto; }
+.ai-md pre code { background: none; padding: 0; }
+.ai-md blockquote { border-left: 2px solid var(--pending); padding-left: 8px; color: var(--muted); margin: 4px 0; }
+.ai-md a { color: var(--pending); }
+.ai-cards { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.ai-card { border: 1px solid var(--border2); background: var(--bg); border-radius: 10px; padding: 6px 8px; display: flex; flex-direction: column; gap: 5px; max-width: 100%; }
+.ai-card-title { font: 10px/1.4 Consolas, monospace; color: var(--muted); }
+.ai-card-btns { display: flex; flex-wrap: wrap; gap: 4px; }
+.ai-card-btns button { font-size: 11px; padding: 2px 8px; border: 1px solid var(--border2); border-radius: 999px; color: var(--fg); background: var(--bg3); }
+.ai-card-btns button:hover { border-color: var(--pending); color: var(--pending); }
+.ai-compose { border-top: 1px solid var(--border); padding: 8px 14px 12px; display: flex; flex-direction: column; gap: 6px; }
+.ai-compose textarea { width: 100%; resize: none; background: var(--bg); color: var(--fg); border: 1px solid var(--border2); border-radius: 999px; padding: 8px 14px; font: 12px/1.5 "Segoe UI", "Microsoft YaHei", sans-serif; user-select: text; }
 .ai-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.ai-actions button { border-radius: 999px; padding: 3px 14px; }
 .modal-backdrop { position: fixed; inset: 0; z-index: 80; background: rgba(0, 0, 0, 0.65); display: flex; align-items: center; justify-content: center; }
 .modal-card { width: 440px; max-width: calc(100vw - 24px); background: var(--bg2); border: 1px solid var(--border2); border-radius: 6px; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.6); }
 .modal-body { padding: 12px; display: flex; flex-direction: column; gap: 10px; }

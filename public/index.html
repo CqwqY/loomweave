@@ -95,43 +95,38 @@
           </div>
         </section>
         <section id="viewport-panel" class="center-pane">
-          <div id="view-toolbar" class="view-toolbar">
-            <div class="seg" id="mode-seg">
-              <button data-mode="edit" class="active" title="编辑模式">编辑</button>
-              <button data-mode="preview" title="预览模式 (Play)">预览</button>
+          <nav id="vp-rail" class="vp-rail" aria-label="视口工具栏">
+            <button type="button" id="btn-rail-collapse" class="rail-collapse" title="折叠 / 展开工具栏 (B)">&laquo;</button>
+            <div class="rail-group" id="gizmo-seg">
+              <button type="button" data-gizmo="translate" class="rail-btn active" title="移动 (W)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l3 3h-2v4h4V7l3 3-3 3v-2h-4v4h2l-3 3-3-3h2v-4H7v2l-3-3 3-3v2h4V7H9l3-3z"/></svg></button>
+              <button type="button" data-gizmo="rotate" class="rail-btn" title="旋转 (E)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5.2 11.2A7 7 0 0 1 17.4 6.8M18.8 12.8A7 7 0 0 1 6.6 17.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M17.6 3.4v4.2h-4.2M6.4 20.6v-4.2h4.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 10.4l1.6 1.6L12 13.6 10.4 12z"/></svg></button>
+              <button type="button" data-gizmo="scale" class="rail-btn" title="缩放 (R)"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5.5" y="5.5" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5"/><rect x="5.5" y="13.5" width="5.5" height="5" fill="currentColor"/><path d="M12.5 11.5l6-6M14.5 5.5h4v4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+              <button type="button" data-gizmo="rect" class="rail-btn" title="矩形变换 (T, UI)"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M12 2v3.5M12 18.5V22M2 12h3.5M18.5 12H22" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
             </div>
-            <div class="seg" id="vp-seg">
-              <button data-vp="3d" class="active" title="3D 视图">3D</button>
-              <button data-vp="2d" title="2D 视图">2D</button>
+            <div class="rail-grow"></div>
+            <div class="rail-group hidden" id="mode-seg">
+              <button type="button" data-mode="preview" class="rail-btn"></button>
+              <button type="button" data-mode="edit" class="rail-btn active"></button>
             </div>
-            <span class="tool-divider"></span>
-            <div class="seg" id="gizmo-seg">
-              <button data-gizmo="translate" class="active" title="移动 (W)">W</button>
-              <button data-gizmo="rotate" title="旋转 (E)">E</button>
-              <button data-gizmo="scale" title="缩放 (R)">R</button>
-              <button data-gizmo="rect" title="矩形变换 (T, UI)">T</button>
+          </nav>
+          <div id="viewport-float" class="viewport-float">
+            <div class="float-seg" id="vp-seg">
+              <button type="button" data-vp="3d" class="float-btn active" title="3D 视图">3D</button>
+              <button type="button" data-vp="2d" class="float-btn" title="2D 视图">2D</button>
             </div>
-            <span class="tool-divider"></span>
-            <span class="view-tools">
-              <button id="btn-add-entity" title="添加实体">+ 实体</button>
-              <button id="btn-add-comp" title="添加组件">+ 组件</button>
-            </span>
-            <span class="tool-spacer"></span>
-            <span class="cam-preset" title="相机预设">
-              <select id="cam-preset" title="相机预设">
-                <option value="persp">透视</option>
-                <option value="front">前</option>
-                <option value="top">顶</option>
-                <option value="right">右</option>
-              </select>
-            </span>
-            <span class="res-preset" title="视口渲染分辨率（越低越流畅）">
-              <select id="res-select" title="视口渲染分辨率">
-                <option value="0.5">50%</option>
-                <option value="0.75">75%</option>
-                <option value="1">100%</option>
-              </select>
-            </span>
+            <button type="button" id="btn-add-entity" class="hidden" title="添加实体 (Shift+A)"></button>
+            <button type="button" id="btn-add-comp" class="hidden" title="添加组件"></button>
+            <select id="cam-preset" title="相机预设">
+              <option value="persp">透视</option>
+              <option value="front">前</option>
+              <option value="top">顶</option>
+              <option value="right">右</option>
+            </select>
+            <select id="res-select" title="视口渲染分辨率（越低越流畅）">
+              <option value="0.5">50%</option>
+              <option value="0.75">75%</option>
+              <option value="1">100%</option>
+            </select>
             <span id="zoom-label" class="zoom-label" title="缩放">100%</span>
           </div>
           <section id="viewport-wrap">
@@ -268,18 +263,18 @@
     <div id="ctx-menu" class="ctx-menu hidden"></div>
   </main>
 
-  <div id="ai-drawer" class="ai-drawer hidden" aria-label="AI 副驾">
-    <div class="panel-header">
-      <span>AI 副驾 <span id="ai-drawer-model" class="ai-model-tag"></span></span>
-      <span class="panel-tools">
-        <button id="btn-ai-settings" title="配置辅助 AI">设置</button>
-        <button id="btn-ai-close" title="关闭 (Esc)">x</button>
-      </span>
+  <div id="ai-capsule" class="ai-capsule hidden" aria-label="AI 对话胶囊">
+    <div class="capsule-head">
+      <span id="ai-capsule-match" class="capsule-match">自动匹配上下文</span>
+      <span id="ai-capsule-model" class="ai-model-tag"></span>
+      <button id="btn-ai-settings" title="配置辅助 AI">设置</button>
+      <button id="btn-ai-close" title="关闭 (Esc)">x</button>
     </div>
-    <div id="ai-messages" class="ai-messages"><p class="empty">输入问题开始对话；上下文自动附带当前文件、选区与选中节点</p></div>
-    <div class="ai-compose">
-      <div id="ai-ctx" class="ai-ctx"></div>
-      <textarea id="ai-input" rows="3" spellcheck="false" placeholder="向辅助 AI 提问 (Ctrl+Enter 发送)"></textarea>
+    <div id="ai-messages" class="ai-messages capsule-messages">
+      <div class="ai-msg assistant"><div class="ai-msg-role">辅助 AI</div><div class="ai-md">框选代码或选中节点图卡片后按 Ctrl+K，我会自动带上上下文。</div></div>
+    </div>
+    <div class="ai-compose capsule-compose">
+      <textarea id="ai-input" rows="2" spellcheck="false" placeholder="针对匹配内容提问 (Ctrl+Enter 发送)"></textarea>
       <div class="ai-actions"><button id="btn-ai-send">发送</button></div>
     </div>
   </div>
@@ -308,7 +303,10 @@
   // Panel windows (?panel=<id>) run the lightweight mirror entry instead of
   // the full editor: no WebGL, no document, no MCP, and no three.js download.
   const p = new URLSearchParams(location.search).get('panel');
-  if (!p) await new Promise((res, rej) => { const t = document.createElement('script'); t.src = 'vendor/three.min.js'; t.onload = res; t.onerror = rej; document.body.appendChild(t); });
+  if (!p) {
+    await new Promise((res, rej) => { const t = document.createElement('script'); t.src = 'vendor/three.min.js'; t.onload = res; t.onerror = rej; document.body.appendChild(t); });
+    await new Promise((res, rej) => { const t = document.createElement('script'); t.src = 'vendor/TransformControls.js'; t.onload = res; t.onerror = rej; document.body.appendChild(t); });
+  }
   const s = document.createElement('script');
   s.type = 'module';
   s.src = p ? 'panel.js' : 'editor.js';
