@@ -57,6 +57,7 @@
           <button class="view-tab active" data-view="viewport" title="3D 视口 (F1)"><span class="tab-ico">[ ]</span>视口</button>
           <button class="view-tab" data-view="code" title="代码编辑器 (F2)"><span class="tab-ico">&lt;/&gt;</span>代码 <span id="tab-code-name" class="tab-sub"></span></button>
           <button class="view-tab" data-view="graph" title="逻辑节点图 (F3)"><span class="tab-ico">&#9642;&#8212;&#9642;</span>逻辑</button>
+          <button class="view-tab" data-view="settings" title="项目设置：物理 / 渲染引擎参数与兑换码等列表"><span class="tab-ico">::</span>项目</button>
         </div>
         <span class="tabbar-tools">
           <button id="btn-preview-browser" class="scene" title="在编辑器内打开/关闭项目场景 (F5)">打开场景</button>
@@ -114,6 +115,7 @@
               <button type="button" data-vp="3d" class="float-btn active" title="3D 视图">3D</button>
               <button type="button" data-vp="2d" class="float-btn" title="2D 视图">2D</button>
             </div>
+            <button type="button" id="btn-physics-sim" class="float-btn" title="内置物理模拟：动态刚体受重力下落、碰撞（cannon-es）">物理</button>
             <button type="button" id="btn-add-entity" class="hidden" title="添加实体 (Shift+A)"></button>
             <button type="button" id="btn-add-comp" class="hidden" title="添加组件"></button>
             <select id="cam-preset" title="相机预设">
@@ -183,6 +185,15 @@
             </div>
             <div id="editor-status" class="editor-status"><span id="ed-lang">-</span><span id="ed-cursor">行 1, 列 1</span><span id="ed-saved"></span></div>
           </section>
+        </section>
+        <section id="settings-panel" class="center-pane hidden">
+          <div class="settings-head">
+            <span class="graph-title">项目设置</span>
+            <span class="settings-sub">loomweave.settings.json · 直接由人修改并自动保存，AI 也可编辑</span>
+            <span id="settings-saved" class="settings-saved"></span>
+            <button id="btn-settings-reload" class="graph-btn" title="重新从磁盘读取项目设置">重新加载</button>
+          </div>
+          <div id="settings-body" class="settings-body"></div>
         </section>
         <section id="graph-panel" class="center-pane hidden">
           <div class="graph-toolbar">

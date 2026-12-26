@@ -129,7 +129,7 @@ const TOOLS = [
   },
   {
     name: 'loomweave_list_components',
-    description: 'List component types the editor supports and their default fields: MeshRenderer (mesh box|sphere|plane|cylinder, color, castShadow, receiveShadow), Light, Camera, Rigidbody, Collider, Script, and UI components (Image, Button, Text, InputField, Slider, Toggle, ScrollView). Call once before proposing nodes so field names are exact.',
+    description: 'List component types the editor supports and their default fields: physics Rigidbody (mode dynamic|static|kinematic, mass, drag, angularDrag, gravityScale, useGravity, freezeRotation, lockPosition) and Collider (collision simple|complex, shape box|sphere|capsule|cylinder|mesh, size, radius, height, center, isTrigger, friction, restitution); rendering MeshRenderer (mesh box|sphere|plane|cylinder, color, metalness, roughness, emissive, opacity, wireframe, castShadow, receiveShadow), Light, Camera; Script; and UI components (Image, Button, Text, InputField, Slider, Toggle, ScrollView). Call once before proposing nodes so field names are exact.',
     inputSchema: { type: 'object', properties: {} }
   },
   {

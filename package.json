@@ -20,6 +20,7 @@
   },
   "dependencies": {
     "acorn": "^8.19.2",
+    "cannon-es": "^0.20.0",
     "three": "0.187.0"
   },
   "devDependencies": {

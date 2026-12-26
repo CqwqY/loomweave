@@ -16,11 +16,24 @@ export function newAssetId(name) { return `as_${name.toLowerCase().replace(/[^a-
 export function fieldId(componentId, path) { return `fld_${componentId.replace(/^cmp_/, '')}_${path.replace(/\./g, '_')}`; }
 
 const COMPONENT_DEFAULTS = {
-  MeshRenderer: { mesh: 'box', material: 'default', castShadow: true, receiveShadow: true },
+  // Built-in rendering (Three.js) and physics (cannon-es) components.
+  MeshRenderer: {
+    mesh: 'box', material: 'default', color: '#c9c9c9', castShadow: true, receiveShadow: true,
+    metalness: 0.1, roughness: 0.65, emissive: '#000000', opacity: 1, wireframe: false
+  },
   Light: { type: 'directional', color: '#ffffff', intensity: 1, range: 0, shadow: true },
   Camera: { projection: 'perspective', fov: 60, near: 0.1, far: 1000, clearColor: '#0f1115' },
-  Rigidbody: { mass: 1, drag: 0, gravity: 1, isKinematic: false },
-  Collider: { shape: 'box', size: [1, 1, 1], isTrigger: false },
+  // Rigidbody follows Unity: mode replaces isKinematic (dynamic | static | kinematic).
+  Rigidbody: {
+    mode: 'dynamic', mass: 1, drag: 0.01, angularDrag: 0.05, gravityScale: 1, useGravity: true,
+    freezeRotation: false, lockPosition: [false, false, false]
+  },
+  // Collider follows UE's split: simple primitive shapes vs complex mesh
+  // collision (per-triangle of the rendered geometry).
+  Collider: {
+    collision: 'simple', shape: 'box', size: [1, 1, 1], radius: 0.5, height: 1,
+    center: [0, 0, 0], isTrigger: false, friction: 0.3, restitution: 0.1
+  },
   Script: { script: null, vars: {} },
   // Mirror of a live project object's self-declared fields (fields()/getField()/
   // setField() on the mount handle). Not in the catalogue: the project owns
@@ -35,6 +48,10 @@ const COMPONENT_DEFAULTS = {
   ScrollView: { content: null, movementType: 'elastic', horizontal: false, vertical: true }
 };
 
+// Deep copy of a component type's default fields (null when unknown type).
+export function componentDefaults(type) {
+  return COMPONENT_DEFAULTS[type] ? JSON.parse(JSON.stringify(COMPONENT_DEFAULTS[type])) : null;
+}
 export function isUIComponent(type) {
   return ['Image', 'Button', 'Text', 'InputField', 'Slider', 'Toggle', 'ScrollView', 'Canvas', 'Panel'].includes(type);
 }
@@ -42,7 +59,9 @@ export function isUIComponent(type) {
 // its layer grouping. `custom` types (not in COMPONENT_DEFAULTS) are still
 // allowed by addComponent; they simply start with no fields.
 export const COMPONENT_CATALOG = [
-  { group: '3D', types: ['MeshRenderer', 'Light', 'Camera', 'Rigidbody', 'Collider', 'Script'] },
+  { group: '物理', types: ['Rigidbody', 'Collider'] },
+  { group: '渲染', types: ['MeshRenderer', 'Light', 'Camera'] },
+  { group: '逻辑', types: ['Script'] },
   { group: 'UI', types: ['Image', 'Button', 'Text', 'InputField', 'Slider', 'Toggle', 'ScrollView'] },
 ];
 

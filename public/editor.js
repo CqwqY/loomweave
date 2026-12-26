@@ -1,12 +1,15 @@
 // LoomWeave editor entry: wires document -> Three.js viewport -> panels -> AI bridge.
 
-import { SceneDocument, isUIComponent, newEntityId, COMPONENT_CATALOG } from '../src/doc.js';
+import { SceneDocument, isUIComponent, newEntityId, COMPONENT_CATALOG, componentDefaults } from '../src/doc.js';
 import { LogicGraph } from '../src/graph.js';
 import { GraphCanvas } from './graph-canvas.js';
 import { CodeGraphCanvas } from './codegraph-canvas.js';
 import { buildFunctionGraph, buildStatementGraph, renameFunction, writeNodeEdit, applyEdits } from '../src/codeparse.js';
 import { createLexicon } from '../src/lexicon.js';
 import { Bridge } from '../src/bridge.js';
+// Built-in physics engine (cannon-es 0.20, the Bullet-lineage engine used by
+// most Three.js projects): vendored so the portable app runs offline.
+import * as CANNON from './vendor/cannon-es.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -43,7 +46,8 @@ const RENDER_SCALE_LEVELS = [0.5, 0.75, 1];
 let renderScale = Number(localStorage.getItem('lw.renderScale')) || 0.75;
 if (!RENDER_SCALE_LEVELS.includes(renderScale)) renderScale = 0.75;
 function applyRenderScale() {
-  const dpr = Math.min(devicePixelRatio || 1, 1.5);
+  const cap = Math.max(0.5, Math.min(3, Number(projectSettings?.render?.pixelRatioCap) || 1.5));
+  const dpr = Math.min(devicePixelRatio || 1, cap);
   renderer.setPixelRatio(dpr * renderScale);
   resize();
   localStorage.setItem('lw.renderScale', String(renderScale));
@@ -142,6 +146,13 @@ async function pick(e) {
 // ---- entity -> Three.js object sync --------------------------------------------
 
 const viewObjects = new Map(); // entityId -> Object3D
+// Project-level settings (loomweave.settings.json in the working directory):
+// engine parameters for the built-in physics/render runtimes plus simple
+// human-maintained lists such as redeem codes. Loaded per workspace below.
+let projectSettings = null;
+// Built-in physics simulation state (editor viewport only; never mutates the
+// scene document, restores transforms on stop).
+const physicsSim = { playing: false, world: null, items: [], acc: 0, last: 0, error: '' };
 
 function geoFor(kind) {
   switch (kind) {
@@ -152,10 +163,54 @@ function geoFor(kind) {
   }
 }
 
+function rendererFields(entity) {
+  return [...entity.components.values()].find((x) => x.type === 'MeshRenderer')?.fields || {};
+}
+// Material parameters mirror the MeshRenderer component fields.
+function applyMaterial(mat, entity) {
+  const f = rendererFields(entity);
+  const op = Math.max(0, Math.min(1, Number(f.opacity ?? 1))) * (entity.pending ? 0.45 : 1);
+  mat.color.set(f.color || '#c9c9c9');
+  mat.metalness = Math.max(0, Math.min(1, Number(f.metalness ?? 0.1)));
+  mat.roughness = Math.max(0, Math.min(1, Number(f.roughness ?? 0.65)));
+  if (mat.emissive) mat.emissive.set(f.emissive || '#000000');
+  mat.wireframe = !!f.wireframe;
+  mat.transparent = op < 1;
+  mat.opacity = op;
+  mat.needsUpdate = true;
+}
 function materialFor(entity) {
-  const c = [...entity.components.values()].find((x) => x.type === 'MeshRenderer');
-  const color = c?.fields?.color || '#c9c9c9';
-  return new THREE.MeshStandardMaterial({ color, transparent: true, opacity: entity.pending ? 0.45 : 1 });
+  const mat = new THREE.MeshStandardMaterial();
+  applyMaterial(mat, entity);
+  return mat;
+}
+
+// Collider gizmo: green wireframe of the physics shape, drawn as a child so
+// it follows the object's transform (Unity/UE show colliders as overlays).
+function buildColliderHelper(entity) {
+  const col = [...entity.components.values()].find((x) => x.type === 'Collider');
+  if (!col) return null;
+  const f = col.fields || {};
+  const [cx, cy, cz] = Array.isArray(f.center) ? f.center : [0, 0, 0];
+  let geo;
+  if (f.collision === 'complex' || f.shape === 'mesh') {
+    const meshType = rendererFields(entity).mesh || 'box';
+    geo = new THREE.EdgesGeometry(geoFor(meshType));
+  } else if (f.shape === 'sphere') {
+    const r = Math.max(0.01, Number(f.radius) || 0.5);
+    geo = new THREE.EdgesGeometry(new THREE.SphereGeometry(r, 12, 8));
+  } else if (f.shape === 'capsule' || f.shape === 'cylinder') {
+    const r = Math.max(0.01, Number(f.radius) || 0.5);
+    const h = Math.max(0.01, Number(f.height) || 1);
+    geo = new THREE.EdgesGeometry(new THREE.CylinderGeometry(r, r, h, 10, 1));
+  } else {
+    const sz = Array.isArray(f.size) ? f.size : [1, 1, 1];
+    geo = new THREE.EdgesGeometry(new THREE.BoxGeometry(Math.max(0.01, Number(sz[0]) || 1), Math.max(0.01, Number(sz[1]) || 1), Math.max(0.01, Number(sz[2]) || 1)));
+  }
+  const lines = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: 0x5fd38a, transparent: true, opacity: 0.85 }));
+  lines.position.set(Number(cx) || 0, Number(cy) || 0, Number(cz) || 0);
+  lines.userData.colliderHelper = true;
+  return lines;
 }
 
 function buildObject(entity) {
@@ -165,6 +220,7 @@ function buildObject(entity) {
   if (mesh) {
     obj = new THREE.Mesh(geoFor(mesh.fields.mesh), materialFor(entity));
     obj.castShadow = !!mesh.fields.castShadow;
+    obj.receiveShadow = !!mesh.fields.receiveShadow;
   } else if (light) {
     obj = new THREE.DirectionalLight(light.fields.color, Number(light.fields.intensity) || 1);
   } else {
@@ -172,6 +228,8 @@ function buildObject(entity) {
     // with green/red/blue spikes and are not selectable geometry).
     obj = new THREE.Object3D();
   }
+  const helper = buildColliderHelper(entity);
+  if (helper) obj.add(helper);
   obj.userData.entityId = entity.id;
   return obj;
 }
@@ -184,13 +242,11 @@ function syncObject(obj, entity) {
   obj.rotation.set(rx, ry, rz);
   obj.scale.set(Math.max(0.001, sx), Math.max(0.001, sy), Math.max(0.001, sz));
   obj.visible = state.layerVisible[entity.layer === 'ui' ? 'ui' : 'world'];
-  if (obj.isMesh) {
-    obj.material.opacity = entity.pending ? 0.45 : 1;
-    obj.material.color.set([...entity.components.values()].find((x) => x.type === 'MeshRenderer')?.fields?.color || '#c9c9c9');
-  }
+  if (obj.isMesh) applyMaterial(obj.material, entity);
 }
 
 function rebuildViews() {
+  if (physicsSim.playing) stopPhysics();
   for (const o of viewObjects.values()) scene.remove(o);
   viewObjects.clear();
   for (const e of doc.entities.values()) {
@@ -783,7 +839,11 @@ const FIELD_LABELS = {
   type: '类型', color: '颜色', intensity: '强度', range: '范围', shadow: '阴影',
   projection: '投影', fov: 'FOV', near: '近裁面', far: '远裁面', clearColor: '背景色',
   mass: '质量', drag: '阻力', gravity: '重力', isKinematic: '运动学',
+  mode: '模式', angularDrag: '角阻力', gravityScale: '重力倍率', useGravity: '受重力',
+  freezeRotation: '冻结旋转', lockPosition: '位置锁定',
   shape: '形状', size: '尺寸', isTrigger: '触发器',
+  collision: '碰撞模式', radius: '半径', height: '高度', center: '中心偏移', friction: '摩擦系数', restitution: '弹性',
+  metalness: '金属度', roughness: '粗糙度', emissive: '自发光', opacity: '不透明度', wireframe: '线框',
   script: '脚本', vars: '变量',
   sprite: '图片', raycastTarget: '射线目标',
   interactable: '可交互', transition: '过渡', onClick: 'OnClick',
@@ -793,6 +853,20 @@ const FIELD_LABELS = {
   isOn: '开启', movementType: '移动类型', horizontal: '水平', vertical: '垂直'
 };
 
+// Enum choices for editor-owned components (the inspector renders a select
+// instead of a free-text box). Values are the raw field values.
+const FIELD_SELECT = {
+  mode: ['dynamic', 'static', 'kinematic'],
+  collision: ['simple', 'complex'],
+  shape: ['box', 'sphere', 'capsule', 'cylinder', 'mesh'],
+  mesh: ['box', 'sphere', 'plane', 'cylinder'],
+  type: ['directional', 'point', 'spot']
+};
+const FIELD_SELECT_LABELS = {
+  mode: { dynamic: 'dynamic 动态', static: 'static 静态', kinematic: 'kinematic 运动学' },
+  collision: { simple: 'simple 简单碰撞', complex: 'complex 复杂碰撞' },
+  shape: { box: 'box 盒', sphere: 'sphere 球', capsule: 'capsule 胶囊', cylinder: 'cylinder 圆柱', mesh: 'mesh 网格' }
+};
 function fieldRow(label, input, fid, pending) {
   const row = document.createElement('div');
   row.className = 'field' + (pending ? ' pending-field' : '');
@@ -1060,8 +1134,28 @@ function renderInspector() {
     for (const [k, val] of Object.entries(c.fields)) {
       let input;
       const s = schema[k] || {};
-      const t = s.type || (typeof val === 'number' ? 'number' : typeof val === 'boolean' ? 'bool' : (typeof val === 'string' && /^#[0-9a-fA-F]{6}$/.test(val)) ? 'color' : 'text');
-      if (t === 'select' && Array.isArray(s.options)) {
+      const selectOpts = !isLive && FIELD_SELECT[k] && (typeof val === 'string' || k === 'shape') ? FIELD_SELECT[k] : (Array.isArray(s.options) ? s.options : null);
+      const t = s.type || (Array.isArray(val) ? 'vec3' : typeof val === 'number' ? 'number' : typeof val === 'boolean' ? 'bool' : (typeof val === 'string' && /^#[0-9a-fA-F]{6}$/.test(val)) ? 'color' : 'text');
+      if (selectOpts && (t === 'select' || !Array.isArray(s.options)) && typeof val === 'string') {
+        input = document.createElement('select');
+        const labels = FIELD_SELECT_LABELS[k] || {};
+        for (const o of selectOpts) {
+          const op = document.createElement('option'); op.value = String(o);
+          op.textContent = labels[o] || String(o);
+          if (String(val) === String(o)) op.selected = true;
+          input.appendChild(op);
+        }
+        input.addEventListener('change', () => { doc.setField(id, c.id, k, input.value, { source: 'human' }); onFieldChanged(id); });
+      } else if (t === 'vec3' && Array.isArray(val) && val.length === 3 && val.every((n) => typeof n === 'number')) {
+        input = document.createElement('div');
+        input.className = 'vec3';
+        val.forEach((n, i) => input.appendChild(numberInput(n, (nv) => {
+          const arr = [...c.fields[k]];
+          arr[i] = nv;
+          doc.setField(id, c.id, k, arr, { source: 'human' });
+          onFieldChanged(id);
+        })));
+      } else if (t === 'select' && Array.isArray(s.options)) {
         input = document.createElement('select');
         for (const o of s.options) { const op = document.createElement('option'); op.value = String(o); op.textContent = String(o); if (String(val) === String(o)) op.selected = true; input.appendChild(op); }
         input.addEventListener('change', () => { doc.setField(id, c.id, k, input.value, { source: 'human' }); onFieldChanged(id); });
@@ -1602,7 +1696,9 @@ function setView(v) {
   document.getElementById('viewport-panel').classList.toggle('hidden', v !== 'viewport');
   document.getElementById('editor-panel').classList.toggle('hidden', v !== 'code');
   document.getElementById('graph-panel').classList.toggle('hidden', v !== 'graph');
+  document.getElementById('settings-panel')?.classList.toggle('hidden', v !== 'settings');
   if (v === 'viewport') { resize(); layoutPreview(); }
+  if (v === 'settings') renderSettingsPanel();
   if (v === 'graph') {
     if (graphMode === 'code') loadCodeGraph();
     else graphCanvas?.fit();
@@ -2468,8 +2564,10 @@ async function applyWorkspace(dir) {
   clearTimeout(sceneSaveTimer);
   closeAllTabs();
   fileState.dir = dir;
-  // Restore this project's AI context (transcript + model history).
+  // Restore this project's AI context (transcript + model history) and its
+  // project settings (physics / render / gameplay lists).
   await loadAISessionFor(dir);
+  await loadProjectSettings(dir);
   hideWorkspaceHome();
   fileState.expanded = new Set(['']);
   const nameEl = document.getElementById('project-name');
@@ -3594,7 +3692,12 @@ const AGENT_TOOLS = [
   { type: 'function', function: { name: 'search_code', description: '在工作目录源码中搜索文本，返回命中的文件、行号与片段。', parameters: { type: 'object', properties: { query: { type: 'string' }, max_results: { type: 'integer' } }, required: ['query'] } } },
   { type: 'function', function: { name: 'open_file', description: '在编辑器中打开文件并跳到指定行，方便用户查看。', parameters: { type: 'object', properties: { path: { type: 'string' }, line: { type: 'integer' } }, required: ['path'] } } },
   { type: 'function', function: { name: 'edit_file', description: '把文件中唯一匹配的 old_text 替换为 new_text。需要用户许可后才会写入。', parameters: { type: 'object', properties: { path: { type: 'string' }, old_text: { type: 'string' }, new_text: { type: 'string' }, reason: { type: 'string' } }, required: ['path', 'old_text', 'new_text'] } } },
-  { type: 'function', function: { name: 'write_file', description: '覆盖写入或新建整个文件。需要用户许可后才会写入。', parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' }, reason: { type: 'string' } }, required: ['path', 'content'] } } }
+  { type: 'function', function: { name: 'write_file', description: '覆盖写入或新建整个文件。需要用户许可后才会写入。', parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' }, reason: { type: 'string' } }, required: ['path', 'content'] } } },
+  { type: 'function', function: { name: 'list_scene', description: '列出当前场景文档的实体（id、名称、位置、组件与字段），用于查找要给哪个物体加组件。', parameters: { type: 'object', properties: {} } } },
+  { type: 'function', function: { name: 'add_component', description: '给场景实体添加内置引擎组件（以组件形式挂到物体上，需要用户许可）：Rigidbody 刚体 {mode dynamic|static|kinematic, mass, drag, angularDrag, gravityScale, useGravity, freezeRotation, lockPosition}、Collider 碰撞体 {collision simple|complex, shape box|sphere|capsule|cylinder|mesh, size, radius, height, center, isTrigger, friction, restitution}、MeshRenderer 渲染 {mesh, color, metalness, roughness, emissive, opacity, wireframe}、Light、Camera。complex 碰撞按渲染网格三角面生成（static 为 Trimesh，dynamic 回退为包围盒）。', parameters: { type: 'object', properties: { entity: { type: 'string', description: '实体 id 或名称' }, type: { type: 'string' }, fields: { type: 'object' }, reason: { type: 'string' } }, required: ['entity', 'type'] } } },
+  { type: 'function', function: { name: 'set_component', description: '修改实体已有组件的字段（需要用户许可），只传要改的字段。', parameters: { type: 'object', properties: { entity: { type: 'string', description: '实体 id 或名称' }, type: { type: 'string' }, fields: { type: 'object' }, reason: { type: 'string' } }, required: ['entity', 'type', 'fields'] } } },
+  { type: 'function', function: { name: 'get_project_settings', description: '读取项目设置（loomweave.settings.json）：内置物理 cannon-es / 渲染 three.js 参数，以及 gameplay.codes 兑换码、gameplay.entries 通用条目。', parameters: { type: 'object', properties: {} } } },
+  { type: 'function', function: { name: 'update_project_settings', description: '修改项目设置（需要用户许可后保存到 loomweave.settings.json）：patch 支持 physics {enabled, gravity:[x,y,z], fixedStep, iterations, allowSleep}、render {background, toneMapping, exposure, shadows, pixelRatioCap, fog:{enabled,color,near,far}}、gameplay {codes:[{code,reward,limit}], entries:[{name,value}], addCode:{code,reward,limit}, removeCode:"码"}。', parameters: { type: 'object', properties: { patch: { type: 'object' }, reason: { type: 'string' } }, required: ['patch'] } } }
 ];
 let agentHistory = [];
 const pendingApprovals = new Set();
@@ -3656,6 +3759,11 @@ function toolStepLabel(name, args) {
   if (name === 'open_file') return `打开 ${p}${args?.line ? ':' + args.line : ''}`;
   if (name === 'edit_file') return `修改 ${p} (等待许可)`;
   if (name === 'write_file') return `写入 ${p} (等待许可)`;
+  if (name === 'list_scene') return '查看场景实体';
+  if (name === 'add_component') return `给 ${args?.entity || '?'} 添加组件 ${args?.type || '?'} (等待许可)`;
+  if (name === 'set_component') return `调整 ${args?.entity || '?'} 的 ${args?.type || '?'} (等待许可)`;
+  if (name === 'get_project_settings') return '读取项目设置';
+  if (name === 'update_project_settings') return `修改项目设置 (等待许可)`;
   return name;
 }
 function diffSummary(before, after) {
@@ -3769,6 +3877,88 @@ async function executeAgentTool(name, args) {
     if (!tabs.has(path)) throw new Error('文件不存在: ' + path);
     jumpToCodeLine(line, path);
     return { text: `已在编辑器打开 ${path}:${line}`, summary: `打开 ${path}:${line}` };
+  }
+  if (name === 'list_scene') {
+    const ents = [...doc.entities.values()].filter((e) => !e.live);
+    if (!ents.length) return { text: '(场景里没有实体)', summary: '0 个' };
+    const lines = ents.slice(0, 120).map((e) => {
+      const comps = [...e.components.values()].map((c) => `${c.type}(${c.id})`).join(', ') || '无组件';
+      const t = e.transform.position.map((n) => Number(Number(n).toFixed(2)));
+      return `${e.id} | ${e.name} | ${e.layer} | pos ${t.join(',')} | ${comps}${e.pending ? ' [待确认]' : ''}`;
+    });
+    return { text: lines.join('\n'), summary: `${ents.length} 个实体` };
+  }
+  if (name === 'add_component' || name === 'set_component') {
+    const e = resolveSceneEntity(args?.entity);
+    if (!e) throw new Error('找不到实体: ' + (args?.entity || '') + '（先用 list_scene 查看 id 与名称）');
+    const type = String(args?.type || '');
+    const fields = sanitizeComponentFields(type, args?.fields);
+    const existing = compOf(e, type);
+    if (name === 'add_component') {
+      if (existing) throw new Error(`实体 ${e.name} 已有 ${type}，可用 set_component 修改字段`);
+      const before = JSON.stringify(entityComponentsPlain(e), null, 1);
+      const after = JSON.stringify(entityComponentsPlain(e, { [type]: { ...componentDefaults(type), ...fields } }), null, 1);
+      const ok = await requestEditApproval({ path: `${e.name} (${e.id})`, before, after, note: `添加组件 ${type}` });
+      if (!ok) return { text: '用户拒绝，未添加组件。', summary: '用户拒绝' };
+      doc.beginAction('aiAddComponent');
+      try { doc.addComponent(e.id, type, fields); } finally { doc.endAction(); }
+      select(e.id); rebuildViews(); renderInspector(); renderTree();
+      log(`AI 为 ${e.name} 添加组件 ${type}`, 'ok');
+      return { text: `已为 ${e.name} 添加组件 ${type}，字段: ${JSON.stringify(fields)}`, summary: `已添加 ${type}` };
+    }
+    if (!existing) throw new Error(`实体 ${e.name} 没有 ${type} 组件（先用 add_component 添加）`);
+    const beforeObj = { ...existing.fields };
+    const afterObj = { ...existing.fields, ...fields };
+    const before = JSON.stringify({ [type]: beforeObj }, null, 1);
+    const after = JSON.stringify({ [type]: afterObj }, null, 1);
+    if (before === after) return { text: '组件字段没有变化。', summary: '无变化' };
+    const ok = await requestEditApproval({ path: `${e.name} (${e.id})`, before, after, note: `调整组件 ${type}` });
+    if (!ok) return { text: '用户拒绝，未修改组件。', summary: '用户拒绝' };
+    doc.beginAction('aiSetComponent');
+    try { for (const [k, v] of Object.entries(fields)) doc.setField(e.id, existing.id, k, v, { source: 'human' }); } finally { doc.endAction(); }
+    select(e.id); rebuildViews(); renderInspector();
+    log(`AI 调整 ${e.name}.${type}: ${Object.keys(fields).join(', ')}`, 'ok');
+    return { text: `已更新 ${e.name} 的 ${type}: ${JSON.stringify(fields)}`, summary: `已更新 ${Object.keys(fields).join(', ')}` };
+  }
+  if (name === 'get_project_settings') {
+    const st = projectSettings || normalizeProjectSettings(null);
+    return { text: JSON.stringify(st, null, 1), summary: `${st.gameplay.codes.length} 个兑换码` };
+  }
+  if (name === 'update_project_settings') {
+    const cur = projectSettings || normalizeProjectSettings(null);
+    const patch = args?.patch;
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('缺少 patch 对象');
+    const next = JSON.parse(JSON.stringify(cur));
+    for (const sec of ['physics', 'render', 'gameplay']) {
+      const p = patch[sec];
+      if (p === undefined) continue;
+      if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error(`patch.${sec} 必须是对象`);
+      if (sec === 'gameplay') {
+        if (p.codes !== undefined) { if (!Array.isArray(p.codes)) throw new Error('gameplay.codes 必须是数组'); next.gameplay.codes = p.codes; }
+        if (p.entries !== undefined) { if (!Array.isArray(p.entries)) throw new Error('gameplay.entries 必须是数组'); next.gameplay.entries = p.entries; }
+        if (p.addCode !== undefined) { if (!p.addCode || typeof p.addCode !== 'object') throw new Error('addCode 必须是 {code, reward, limit}'); next.gameplay.codes.push({ code: String(p.addCode.code || ''), reward: String(p.addCode.reward || ''), limit: Number(p.addCode.limit) || 1 }); }
+        if (p.removeCode !== undefined) next.gameplay.codes = next.gameplay.codes.filter((c) => c.code !== String(p.removeCode));
+      } else {
+        if (sec === 'render' && p.fog !== undefined) { if (!p.fog || typeof p.fog !== 'object') throw new Error('render.fog 必须是对象'); next.render.fog = { ...next.render.fog, ...p.fog }; }
+        for (const [k, v] of Object.entries(p)) {
+          if (k === 'fog' || k === 'engine') continue;
+          if (!(k in next[sec])) throw new Error(`未知设置项 ${sec}.${k}（可用: ${Object.keys(next[sec]).join(', ')}）`);
+          next[sec][k] = v;
+        }
+      }
+    }
+    const clean = normalizeProjectSettings(next);
+    const before = JSON.stringify(cur, null, 1);
+    const after = JSON.stringify(clean, null, 1);
+    if (before === after) return { text: '项目设置没有变化。', summary: '无变化' };
+    const ok = await requestEditApproval({ path: 'loomweave.settings.json', before, after, note: args?.reason || '修改项目设置' });
+    if (!ok) return { text: '用户拒绝，项目设置未修改。', summary: '用户拒绝' };
+    projectSettings = clean;
+    applyProjectSettings();
+    renderSettingsPanel();
+    scheduleSaveProjectSettings(true);
+    log('AI 修改项目设置: ' + (args?.reason || Object.keys(patch).join(', ')), 'ok');
+    return { text: `已更新并保存项目设置（${Object.keys(patch).join(', ')}）。`, summary: Object.keys(patch).join(', ') };
   }
   if (name === 'edit_file' || name === 'write_file') {
     const path = String(args?.path || '').replace(/^\.\//, '');
@@ -4806,6 +4996,7 @@ function loop() {
   loopTimer = null;
   const projectOnScreen = !document.getElementById('preview-host').classList.contains('hidden');
   if (state.view === 'viewport' && !projectOnScreen) {
+    if (physicsSim.playing) stepPhysics(performance.now());
     syncEditGizmo();
     renderer.render(scene, camera);
     loopTimer = requestAnimationFrame(loop);
@@ -4820,6 +5011,478 @@ function loop() {
     frames = 0; lastFps = now;
   }
 }
+
+// ---- project settings (big graph panel) + built-in engine runtimes ------------
+// Stored in the working directory as loomweave.settings.json so it travels
+// with the project. Humans edit it directly in the settings view (render
+// settings, physics, redeem codes, generic entries); the AI edits the same
+// file through its update_project_settings tool with a permission card.
+const SETTINGS_FILE = 'loomweave.settings.json';
+const DEFAULT_PROJECT_SETTINGS = {
+  $schema: 'loomweave.settings/1',
+  physics: {
+    enabled: true,
+    engine: 'cannon-es 0.20 (Bullet 系刚体引擎)',
+    gravity: [0, -9.82, 0],
+    fixedStep: 1 / 60,
+    iterations: 10,
+    allowSleep: true
+  },
+  render: {
+    engine: 'three.js r187 (WebGLRenderer)',
+    background: '#050505',
+    toneMapping: 'NoToneMapping',
+    exposure: 1,
+    shadows: false,
+    pixelRatioCap: 1.5,
+    fog: { enabled: false, color: '#050505', near: 20, far: 80 }
+  },
+  gameplay: {
+    codes: [],   // 兑换码: { code, reward, limit }
+    entries: []  // 通用条目: { name, value }
+  }
+};
+const TONE_MAPPINGS = {
+  NoToneMapping: 'NoToneMapping', LinearToneMapping: 'LinearToneMapping', ReinhardToneMapping: 'ReinhardToneMapping',
+  CineonToneMapping: 'CineonToneMapping', ACESFilmicToneMapping: 'ACESFilmicToneMapping'
+};
+function clampNum(v, fb, min, max) { const n = Number(v); if (!Number.isFinite(n)) return fb; return Math.min(max, Math.max(min, n)); }
+function cleanVec3(v, fb) {
+  if (!Array.isArray(v) || v.length !== 3) return [...fb];
+  return v.map((x, i) => { const n = Number(x); return Number.isFinite(n) ? n : fb[i]; });
+}
+function cleanHex(v, fb) { return typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v) ? v.toLowerCase() : fb; }
+function normalizeProjectSettings(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const ps = src.physics && typeof src.physics === 'object' ? src.physics : {};
+  const rs = src.render && typeof src.render === 'object' ? src.render : {};
+  const fg = rs.fog && typeof rs.fog === 'object' ? rs.fog : {};
+  const gp = src.gameplay && typeof src.gameplay === 'object' ? src.gameplay : {};
+  const out = JSON.parse(JSON.stringify(DEFAULT_PROJECT_SETTINGS));
+  out.physics.enabled = ps.enabled !== false;
+  out.physics.gravity = cleanVec3(ps.gravity, DEFAULT_PROJECT_SETTINGS.physics.gravity);
+  out.physics.fixedStep = clampNum(ps.fixedStep, 1 / 60, 1 / 240, 1 / 15);
+  out.physics.iterations = Math.round(clampNum(ps.iterations, 10, 1, 40));
+  out.physics.allowSleep = ps.allowSleep !== false;
+  out.render.background = cleanHex(rs.background, '#050505');
+  out.render.toneMapping = TONE_MAPPINGS[rs.toneMapping] ? rs.toneMapping : 'NoToneMapping';
+  out.render.exposure = clampNum(rs.exposure, 1, 0, 5);
+  out.render.shadows = rs.shadows === true;
+  out.render.pixelRatioCap = clampNum(rs.pixelRatioCap, 1.5, 0.5, 3);
+  const fogNear = clampNum(fg.near, 20, 0, 10000);
+  const fogFar = Math.max(fogNear + 0.1, clampNum(fg.far, 80, 0.1, 100000));
+  out.render.fog = { enabled: fg.enabled === true, color: cleanHex(fg.color, '#050505'), near: fogNear, far: fogFar };
+  out.gameplay.codes = (Array.isArray(gp.codes) ? gp.codes : []).filter((o) => o && typeof o === 'object').slice(0, 500).map((o) => ({
+    code: String(o.code ?? ''), reward: String(o.reward ?? ''), limit: Math.round(clampNum(o.limit, 1, 1, 1000000))
+  }));
+  out.gameplay.entries = (Array.isArray(gp.entries) ? gp.entries : []).filter((o) => o && typeof o === 'object').slice(0, 500).map((o) => ({
+    name: String(o.name ?? ''), value: String(o.value ?? '')
+  }));
+  return out;
+}
+let settingsSaveTimer = null;
+function setSettingsSaved(text, cls) { const el = document.getElementById('settings-saved'); if (el) { el.textContent = text; el.className = cls || ''; } }
+function scheduleSaveProjectSettings(immediate) {
+  if (!fileState.dir) return;
+  const dir = fileState.dir;
+  clearTimeout(settingsSaveTimer);
+  const write = async () => {
+    settingsSaveTimer = null;
+    if (fileState.dir !== dir || !projectSettings) return;
+    const r = await lw().writeFile(SETTINGS_FILE, JSON.stringify(projectSettings, null, 2) + '\n').catch(() => null);
+    if (r?.ok) setSettingsSaved('已保存', 'saved');
+    else { setSettingsSaved('保存失败', 'dirty'); log('项目设置保存失败: ' + (r?.error || ''), 'err'); }
+  };
+  if (immediate) write(); else settingsSaveTimer = setTimeout(write, 200);
+}
+async function loadProjectSettings(dir) {
+  clearTimeout(settingsSaveTimer); settingsSaveTimer = null;
+  projectSettings = normalizeProjectSettings(null);
+  if (dir) {
+    const r = await lw().readFile(SETTINGS_FILE).catch(() => null);
+    if (r?.ok && r.value) {
+      try { projectSettings = normalizeProjectSettings(JSON.parse(r.value)); }
+      catch (err) { log('loomweave.settings.json 解析失败，已用默认值: ' + err.message, 'warn'); }
+    }
+  }
+  applyProjectSettings();
+  renderSettingsPanel();
+  setSettingsSaved('', '');
+}
+// Push settings into the editor's own Three.js viewport. The same values are
+// meant as the project-wide engine configuration (see settings comment).
+function applyProjectSettings() {
+  const st = projectSettings || normalizeProjectSettings(null);
+  const r = st.render;
+  try {
+    scene.background = new THREE.Color(r.background);
+    const tm = {
+      NoToneMapping: THREE.NoToneMapping, LinearToneMapping: THREE.LinearToneMapping, ReinhardToneMapping: THREE.ReinhardToneMapping,
+      CineonToneMapping: THREE.CineonToneMapping, ACESFilmicToneMapping: THREE.ACESFilmicToneMapping
+    }[r.toneMapping];
+    renderer.toneMapping = tm === undefined ? THREE.NoToneMapping : tm;
+    renderer.toneMappingExposure = Number(r.exposure) || 1;
+    renderer.shadowMap.enabled = !!r.shadows;
+    sun.castShadow = !!r.shadows;
+    if (r.shadows) { sun.shadow.mapSize.set(1024, 1024); sun.shadow.camera.near = 0.5; sun.shadow.camera.far = 60; sun.shadow.camera.left = -18; sun.shadow.camera.right = 18; sun.shadow.camera.top = 18; sun.shadow.camera.bottom = -18; sun.shadow.camera.updateProjectionMatrix(); }
+    if (r.fog.enabled) {
+      if (!scene.fog || !scene.fog.isFog) scene.fog = new THREE.Fog(r.fog.color, r.fog.near, r.fog.far);
+      else { scene.fog.color.set(r.fog.color); scene.fog.near = r.fog.near; scene.fog.far = r.fog.far; }
+    } else scene.fog = null;
+    applyRenderScale();
+  } catch (err) { log('应用项目设置失败: ' + err.message, 'warn'); }
+}
+
+// ---- built-in physics simulation (cannon-es) -----------------------------------
+// Editor viewport only: bodies are built from the scene document's Rigidbody /
+// Collider components, stepped on the viewport loop and drawn onto the view
+// objects. The document is never mutated: stopping restores the transforms.
+function compOf(entity, type) { return [...entity.components.values()].find((c) => c.type === type); }
+function buildPhysicsWorld() {
+  const ps = (projectSettings || normalizeProjectSettings(null)).physics;
+  const world = new CANNON.World({ gravity: new CANNON.Vec3(ps.gravity[0], ps.gravity[1], ps.gravity[2]) });
+  world.broadphase = new CANNON.SAPBroadphase(world);
+  world.allowSleep = !!ps.allowSleep;
+  world.solver.iterations = Math.max(1, Math.round(ps.iterations));
+  world.defaultContactMaterial.friction = 0.3;
+  world.defaultContactMaterial.restitution = 0.1;
+  const items = [];
+  for (const e of doc.entities.values()) {
+    if (e.pending || e.live || e.layer === 'ui') continue;
+    const rb = compOf(e, 'Rigidbody'), col = compOf(e, 'Collider');
+    if (!rb && !col) continue;
+    const rf = rb?.fields || {}, cf = col?.fields || {};
+    const mode = rb ? String(rf.mode || 'dynamic') : 'static';
+    const dyn = mode === 'dynamic';
+    const body = new CANNON.Body({
+      mass: dyn ? Math.max(0.001, Number(rf.mass) || 1) : 0,
+      type: mode === 'static' ? CANNON.Body.STATIC : mode === 'kinematic' ? CANNON.Body.KINEMATIC : CANNON.Body.DYNAMIC
+    });
+    body.linearDamping = Math.max(0, Number(rf.drag) || 0);
+    body.angularDamping = Math.max(0, Number(rf.angularDrag) || 0);
+    body.fixedRotation = !!rf.freezeRotation;
+    const lock = Array.isArray(rf.lockPosition) ? rf.lockPosition : [];
+    body.linearFactor.set(lock[0] ? 0 : 1, lock[1] ? 0 : 1, lock[2] ? 0 : 1);
+    const sc = e.transform.scale.map((v) => Math.max(0.001, Math.abs(Number(v)) || 1));
+    const cen = Array.isArray(cf.center) ? cf.center.map(Number) : [0, 0, 0];
+    const cx = Number(cen[0]) || 0, cy = Number(cen[1]) || 0, cz = Number(cen[2]) || 0;
+    const center = new CANNON.Vec3(cx * sc[0], cy * sc[1], cz * sc[2]);
+    let added = 0;
+    if (col) {
+      const complex = cf.collision === 'complex' || cf.shape === 'mesh';
+      const baseGeo = geoFor(rendererFields(e).mesh || 'box');
+      if (complex && mode !== 'dynamic') {
+        try {
+          const pos = baseGeo.attributes.position;
+          const verts = [];
+          for (let i = 0; i < pos.count; i++) verts.push((pos.getX(i) + cx) * sc[0], (pos.getY(i) + cy) * sc[1], (pos.getZ(i) + cz) * sc[2]);
+          const tris = baseGeo.index ? Array.from(baseGeo.index.array) : Array.from({ length: pos.count }, (_, i) => i);
+          body.addShape(new CANNON.Trimesh(verts, tris));
+          added++;
+        } catch (err) { log(`实体 ${e.name} 复杂碰撞体构建失败，退回盒体: ${err.message}`, 'warn'); }
+      }
+      if (!added) {
+        if (complex) {
+          // Dynamic bodies cannot use a triangle mesh in cannon-es; use the
+          // mesh's bounding box as the simple fallback.
+          body.addShape(new CANNON.Box(new CANNON.Vec3(sc[0] / 2, sc[1] / 2, sc[2] / 2)), center);
+        } else if (cf.shape === 'sphere') {
+          body.addShape(new CANNON.Sphere(Math.max(0.01, (Number(cf.radius) || 0.5) * Math.max(sc[0], sc[1], sc[2]))), center);
+        } else if (cf.shape === 'capsule' || cf.shape === 'cylinder') {
+          const r = Math.max(0.01, (Number(cf.radius) || 0.5) * Math.max(sc[0], sc[2]));
+          const h = Math.max(0.01, (Number(cf.height) || 1) * sc[1]);
+          body.addShape(new CANNON.Cylinder(r, r, h, 10), center);
+        } else {
+          const sz = Array.isArray(cf.size) ? cf.size : [1, 1, 1];
+          body.addShape(new CANNON.Box(new CANNON.Vec3(
+            Math.max(0.005, (Number(sz[0]) || 1) * sc[0] / 2),
+            Math.max(0.005, (Number(sz[1]) || 1) * sc[1] / 2),
+            Math.max(0.005, (Number(sz[2]) || 1) * sc[2] / 2)
+          )), center);
+        }
+      }
+      baseGeo.dispose();
+      if (cf.isTrigger === true) body.collisionResponse = false;
+    } else {
+      // Rigidbody without an explicit Collider: implicit shape from the mesh.
+      const meshType = rendererFields(e).mesh || 'box';
+      if (meshType === 'sphere') body.addShape(new CANNON.Sphere(0.5 * Math.max(sc[0], sc[1], sc[2])));
+      else if (meshType === 'plane') body.addShape(new CANNON.Box(new CANNON.Vec3(0.5 * sc[0], 0.02, 0.5 * sc[2])));
+      else body.addShape(new CANNON.Box(new CANNON.Vec3(0.5 * sc[0], 0.5 * sc[1], 0.5 * sc[2])));
+    }
+    const [px, py, pz] = e.transform.position;
+    const [rx, ry, rz] = e.transform.rotation;
+    body.position.set(px, py, pz);
+    body.quaternion.setFromEuler(rx, ry, rz, 'XYZ');
+    body.userData = { entityId: e.id };
+    world.addBody(body);
+    const useGrav = rf.useGravity !== false;
+    const gs = useGrav ? (Number.isFinite(Number(rf.gravityScale)) ? Number(rf.gravityScale) : 1) : 0;
+    items.push({ id: e.id, entity: e, body, dynamic: dyn, gravityScale: gs });
+  }
+  return { world, items };
+}
+function stepPhysics(now) {
+  const sim = physicsSim;
+  if (!sim.world) return;
+  const dt = Math.min(0.05, Math.max(0, (now - sim.last) / 1000) || 1 / 60);
+  sim.last = now;
+  sim.acc += dt;
+  const h = clampNum(projectSettings?.physics?.fixedStep, 1 / 60, 1 / 240, 1 / 15);
+  let steps = 0;
+  const g = sim.world.gravity;
+  while (sim.acc >= h && steps < 5) {
+    // Per-body gravityScale: the world adds 1x gravity; top up the difference.
+    for (const it of sim.items) {
+      if (!it.dynamic) continue;
+      const k = it.gravityScale - 1;
+      if (k) { const m = it.body.mass; it.body.force.x += g.x * m * k; it.body.force.y += g.y * m * k; it.body.force.z += g.z * m * k; }
+    }
+    sim.world.step(h);
+    sim.acc -= h;
+    steps++;
+  }
+  if (steps >= 5) sim.acc = 0;
+  for (const it of sim.items) {
+    if (!it.dynamic) continue;
+    const o = viewObjects.get(it.id);
+    if (!o) continue;
+    const b = it.body;
+    o.position.set(b.position.x, b.position.y, b.position.z);
+    o.quaternion.set(b.quaternion.x, b.quaternion.y, b.quaternion.z, b.quaternion.w);
+  }
+}
+function updatePhysicsButton() {
+  const b = document.getElementById('btn-physics-sim');
+  if (!b) return;
+  b.classList.toggle('active', physicsSim.playing);
+  b.textContent = physicsSim.playing ? '停止物理' : '物理';
+  b.title = physicsSim.playing ? '停止物理模拟并还原物体位置' : '内置物理模拟：动态刚体受重力下落、碰撞（cannon-es）';
+}
+function startPhysics() {
+  if (physicsSim.playing) return;
+  const ps = (projectSettings || normalizeProjectSettings(null)).physics;
+  if (!ps.enabled) { toast('物理引擎已在项目设置中关闭'); return; }
+  try {
+    const { world, items } = buildPhysicsWorld();
+    if (!items.length) { toast('场景里没有带 Rigidbody / Collider 的实体'); return; }
+    physicsSim.world = world; physicsSim.items = items; physicsSim.acc = 0; physicsSim.last = performance.now(); physicsSim.playing = true;
+    try { transformControls.detach(); } catch { /* gizmo detach optional */ }
+    updatePhysicsButton();
+    log(`物理模拟开始 (${items.length} 个物体, ${ps.engine})`, 'ok');
+    toast('物理模拟中：点击「停止物理」还原位置');
+  } catch (err) {
+    physicsSim.playing = false; physicsSim.world = null; physicsSim.items = [];
+    updatePhysicsButton();
+    log('物理模拟启动失败: ' + err.message, 'err');
+    toast('物理模拟失败: ' + err.message);
+  }
+}
+function stopPhysics() {
+  const was = physicsSim.playing || !!physicsSim.world;
+  physicsSim.playing = false;
+  physicsSim.world = null;
+  const items = physicsSim.items;
+  physicsSim.items = []; physicsSim.acc = 0;
+  for (const it of items) {
+    const o = viewObjects.get(it.id);
+    const e = doc.entities.get(it.id);
+    if (o && e) syncObject(o, e);
+  }
+  updatePhysicsButton();
+  if (was) {
+    if (state.selected && viewObjects.get(state.selected)) { try { select(state.selected); } catch { /* selection refresh optional */ } }
+    log('物理模拟已停止，位置已还原', '');
+  }
+}
+function togglePhysics() { if (physicsSim.playing) stopPhysics(); else startPhysics(); }
+
+// ---- settings panel DOM ---------------------------------------------------------
+function settingsCard(title, subtitle) {
+  const card = document.createElement('div');
+  card.className = 'scard';
+  const h = document.createElement('div'); h.className = 'scard-title'; h.textContent = title;
+  card.appendChild(h);
+  if (subtitle) { const sub = document.createElement('div'); sub.className = 'scard-sub'; sub.textContent = subtitle; card.appendChild(sub); }
+  const body = document.createElement('div'); body.className = 'scard-body';
+  card.appendChild(body);
+  return { card, body };
+}
+function sRow(label, ctrl, extra) {
+  const row = document.createElement('div'); row.className = 'srow';
+  const l = document.createElement('label'); l.className = 'slabel'; l.textContent = label;
+  row.appendChild(l);
+  if (ctrl) { const c = document.createElement('div'); c.className = 'sctrl'; c.appendChild(ctrl); row.appendChild(c); }
+  if (extra) { const e = document.createElement('div'); e.className = 'sextra'; e.textContent = extra; row.appendChild(e); }
+  return row;
+}
+function sCheck(checked, onChange) {
+  const i = document.createElement('input'); i.type = 'checkbox'; i.checked = !!checked;
+  i.addEventListener('change', () => onChange(i.checked)); return i;
+}
+function sNum(value, onChange, { step = 'any', min, max } = {}) {
+  const i = document.createElement('input'); i.type = 'number'; i.step = step; i.value = value;
+  if (min !== undefined) i.min = min; if (max !== undefined) i.max = max;
+  i.addEventListener('change', () => { const n = Number(i.value); if (Number.isFinite(n)) onChange(n); });
+  return i;
+}
+function sText(value, onChange, placeholder) {
+  const i = document.createElement('input'); i.type = 'text'; i.value = value == null ? '' : value; if (placeholder) i.placeholder = placeholder;
+  i.addEventListener('change', () => onChange(i.value)); return i;
+}
+function sColor(value, onChange) {
+  const i = document.createElement('input'); i.type = 'color'; i.value = value || '#000000';
+  i.addEventListener('change', () => onChange(i.value)); return i;
+}
+function sSelect(value, options, onChange, labels) {
+  const sel = document.createElement('select');
+  for (const o of options) { const op = document.createElement('option'); op.value = o; op.textContent = (labels && labels[o]) || o; if (o === value) op.selected = true; sel.appendChild(op); }
+  sel.addEventListener('change', () => onChange(sel.value)); return sel;
+}
+function sVec3(arr, onChange, step = '0.1') {
+  const box = document.createElement('div'); box.className = 'vec3 svec3';
+  arr.forEach((v, i) => box.appendChild(sNum(v, (n) => { const next = [...arr]; next[i] = n; onChange(next); }, { step })));
+  return box;
+}
+function renderSettingsPanel() {
+  const body = document.getElementById('settings-body');
+  if (!body || !projectSettings) return;
+  body.textContent = '';
+  const ps = projectSettings;
+  const commit = (immediate = true) => {
+    projectSettings = normalizeProjectSettings(ps);
+    applyProjectSettings();
+    renderSettingsPanel();
+    scheduleSaveProjectSettings(immediate);
+  };
+  const grid = document.createElement('div'); grid.className = 'settings-grid';
+
+  // Engine overview card
+  const eng = settingsCard('内置引擎', '引擎能力以组件形式挂在物体上；在视口点击「物理」运行内置物理模拟。');
+  const rigid = [...doc.entities.values()].filter((e) => compOf(e, 'Rigidbody')).length;
+  const coll = [...doc.entities.values()].filter((e) => compOf(e, 'Collider')).length;
+  eng.body.appendChild(sRow('物理引擎', null, ps.physics.engine));
+  eng.body.appendChild(sRow('渲染引擎', null, ps.render.engine));
+  eng.body.appendChild(sRow('场景组件', null, `${rigid} 个 Rigidbody · ${coll} 个 Collider · ${doc.entities.size} 个实体`));
+  eng.body.appendChild(sRow('物理模拟', (() => { const b = document.createElement('button'); b.type = 'button'; b.className = 'sbtn'; b.textContent = physicsSim.playing ? '停止物理' : '开始物理模拟'; b.onclick = () => { togglePhysics(); renderSettingsPanel(); }; return b; })()));
+  grid.appendChild(eng.card);
+
+  // Physics card
+  const pc = settingsCard('物理（cannon-es）', '动态刚体受重力与碰撞约束；static 固定不动，kinematic 按变换移动。');
+  pc.body.appendChild(sRow('启用物理', sCheck(ps.physics.enabled, (v) => { ps.physics.enabled = v; commit(); })));
+  pc.body.appendChild(sRow('重力 (x, y, z)', sVec3(ps.physics.gravity, (v) => { ps.physics.gravity = v; commit(); }, '0.1')));
+  pc.body.appendChild(sRow('固定步长 (秒)', sNum(Number(Number(ps.physics.fixedStep).toFixed(5)), (v) => { ps.physics.fixedStep = v; commit(); }, { step: '0.001', min: '0.004', max: '0.0667' })));
+  pc.body.appendChild(sRow('求解迭代次数', sNum(ps.physics.iterations, (v) => { ps.physics.iterations = v; commit(); }, { step: '1', min: '1', max: '40' })));
+  pc.body.appendChild(sRow('允许休眠', sCheck(ps.physics.allowSleep, (v) => { ps.physics.allowSleep = v; commit(); })));
+  grid.appendChild(pc.card);
+
+  // Render card
+  const rc = settingsCard('渲染（three.js）', '作用于编辑器视口；场景重置时恢复为这里的设置。');
+  rc.body.appendChild(sRow('背景色', sColor(ps.render.background, (v) => { ps.render.background = v; commit(); })));
+  rc.body.appendChild(sRow('色调映射', sSelect(ps.render.toneMapping, Object.keys(TONE_MAPPINGS), (v) => { ps.render.toneMapping = v; commit(); }, { NoToneMapping: '无 (NoToneMapping)', LinearToneMapping: '线性', ReinhardToneMapping: 'Reinhard', CineonToneMapping: 'Cineon', ACESFilmicToneMapping: 'ACES Filmic' })));
+  rc.body.appendChild(sRow('曝光', sNum(ps.render.exposure, (v) => { ps.render.exposure = v; commit(); }, { step: '0.05', min: '0', max: '5' })));
+  rc.body.appendChild(sRow('实时阴影', sCheck(ps.render.shadows, (v) => { ps.render.shadows = v; commit(); })));
+  rc.body.appendChild(sRow('像素比上限', sNum(ps.render.pixelRatioCap, (v) => { ps.render.pixelRatioCap = v; commit(); }, { step: '0.1', min: '0.5', max: '3' })));
+  rc.body.appendChild(sRow('雾', sCheck(ps.render.fog.enabled, (v) => { ps.render.fog.enabled = v; commit(); })));
+  if (ps.render.fog.enabled) {
+    rc.body.appendChild(sRow('雾颜色', sColor(ps.render.fog.color, (v) => { ps.render.fog.color = v; commit(); })));
+    rc.body.appendChild(sRow('雾起始距离', sNum(ps.render.fog.near, (v) => { ps.render.fog.near = v; commit(); }, { step: '1', min: '0' })));
+    rc.body.appendChild(sRow('雾结束距离', sNum(ps.render.fog.far, (v) => { ps.render.fog.far = v; commit(); }, { step: '1', min: '0.1' })));
+  }
+  grid.appendChild(rc.card);
+
+  // Gameplay: redeem codes (human-maintained list, AI can edit too)
+  const cc = settingsCard('兑换码', '重复性简单配置，直接由人增删改；AI 也可通过项目设置工具添加或移除。');
+  const codes = ps.gameplay.codes;
+  if (!codes.length) { const empty = document.createElement('div'); empty.className = 'sempty'; empty.textContent = '还没有兑换码，点击下方「+ 添加兑换码」'; cc.body.appendChild(empty); }
+  codes.forEach((c, i) => {
+    const row = document.createElement('div'); row.className = 'slist-row scol-code';
+    row.appendChild(sText(c.code, (v) => { ps.gameplay.codes[i].code = v; commit(); }, '兑换码'));
+    row.appendChild(sText(c.reward, (v) => { ps.gameplay.codes[i].reward = v; commit(); }, '奖励 / 内容'));
+    row.appendChild(sNum(c.limit, (v) => { ps.gameplay.codes[i].limit = v; commit(); }, { step: '1', min: '1' }));
+    const del = document.createElement('button'); del.type = 'button'; del.className = 'sbtn sdel'; del.textContent = '删除';
+    del.onclick = () => { ps.gameplay.codes.splice(i, 1); commit(); };
+    row.appendChild(del);
+    cc.body.appendChild(row);
+  });
+  const addCode = document.createElement('button'); addCode.type = 'button'; addCode.className = 'sbtn'; addCode.textContent = '+ 添加兑换码';
+  addCode.onclick = () => { ps.gameplay.codes.push({ code: '', reward: '', limit: 1 }); commit(); };
+  cc.body.appendChild(addCode);
+  grid.appendChild(cc.card);
+
+  // Generic repeatable entries
+  const ec = settingsCard('通用条目', '任何重复性的名称/内容配置，直接添加即可（如开关、提示语、初始值）。');
+  const entries = ps.gameplay.entries;
+  if (!entries.length) { const empty = document.createElement('div'); empty.className = 'sempty'; empty.textContent = '还没有条目，点击下方「+ 添加条目」'; ec.body.appendChild(empty); }
+  entries.forEach((c, i) => {
+    const row = document.createElement('div'); row.className = 'slist-row';
+    row.appendChild(sText(c.name, (v) => { ps.gameplay.entries[i].name = v; commit(); }, '名称'));
+    row.appendChild(sText(c.value, (v) => { ps.gameplay.entries[i].value = v; commit(); }, '内容'));
+    const del = document.createElement('button'); del.type = 'button'; del.className = 'sbtn sdel'; del.textContent = '删除';
+    del.onclick = () => { ps.gameplay.entries.splice(i, 1); commit(); };
+    row.appendChild(del);
+    ec.body.appendChild(row);
+  });
+  const addEntry = document.createElement('button'); addEntry.type = 'button'; addEntry.className = 'sbtn'; addEntry.textContent = '+ 添加条目';
+  addEntry.onclick = () => { ps.gameplay.entries.push({ name: '', value: '' }); commit(); };
+  ec.body.appendChild(addEntry);
+  grid.appendChild(ec.card);
+
+  body.appendChild(grid);
+}
+
+// ---- scene component helpers used by the AI agent -------------------------------
+function resolveSceneEntity(ref) {
+  const q = String(ref == null ? '' : ref).trim();
+  if (!q) return null;
+  if (doc.entities.has(q)) return doc.entities.get(q);
+  const all = [...doc.entities.values()].filter((e) => !e.live);
+  const low = q.toLowerCase();
+  return all.find((e) => e.name === q) || all.find((e) => e.name.toLowerCase() === low) || null;
+}
+function entityComponentsPlain(entity, extra) {
+  const out = {};
+  for (const c of entity.components.values()) if (c.type !== 'LiveFields') out[c.type] = c.fields;
+  if (extra) for (const [k, v] of Object.entries(extra)) out[k] = v;
+  return out;
+}
+function sanitizeComponentFields(type, input) {
+  const defaults = componentDefaults(type);
+  if (!defaults) throw new Error('未知组件类型: ' + type + '（可用: Rigidbody, Collider, MeshRenderer, Light, Camera）');
+  const out = {};
+  if (input == null) return out;
+  if (typeof input !== 'object' || Array.isArray(input)) throw new Error('fields 必须是对象');
+  for (const [k, v] of Object.entries(input)) {
+    if (!(k in defaults)) throw new Error(`${type} 没有字段 ${k}（可用: ${Object.keys(defaults).join(', ')}）`);
+    const dv = defaults[k];
+    if (Array.isArray(dv)) {
+      if (!Array.isArray(v) || v.length !== dv.length) throw new Error(`${type}.${k} 需要 ${dv.length} 个元素的数组`);
+      out[k] = dv.every((x) => typeof x === 'boolean') ? v.map(Boolean) : v.map((n) => { const x = Number(n); if (!Number.isFinite(x)) throw new Error(`${type}.${k} 的元素必须是数字`); return x; });
+    } else if (typeof dv === 'number') {
+      const n = Number(v);
+      if (!Number.isFinite(n)) throw new Error(`${type}.${k} 必须是数字`);
+      out[k] = n;
+    } else if (typeof dv === 'boolean') {
+      out[k] = !!v;
+    } else {
+      out[k] = String(v);
+      const opts = FIELD_SELECT[k];
+      if (opts && !opts.includes(out[k])) throw new Error(`${type}.${k} 只能是: ${opts.join(' | ')}`);
+    }
+  }
+  return out;
+}
+
+// Physics toggle and settings reload wiring (buttons live in index.html).
+document.getElementById('btn-physics-sim')?.addEventListener('click', () => {
+  togglePhysics();
+  if (state.view === 'settings') renderSettingsPanel();
+});
+document.getElementById('btn-settings-reload')?.addEventListener('click', async () => {
+  if (!fileState.dir) return;
+  await loadProjectSettings(fileState.dir);
+  toast('项目设置已重新加载');
+});
 
 // ---- boot -------------------------------------------------------------------------------------
 
@@ -4855,6 +5518,8 @@ bridge.connect();
 // to Runtime.evaluate, so expose the few entry points the probes need.
 window.__lwDebug = { tearOut, dockBack, winState, state, doc, select, WINDOWS, toggleWindowHidden, applyWinLayout, layoutPreview,
   aiSettings: () => aiSettings, aiContext: buildAIContext, askAI, toggleAICapsule, matchAIContext, renderMarkdownMd, agentHistory: () => agentHistory,
+  physicsSim, viewObjects, projectSettings: () => projectSettings, togglePhysics, rebuildViews: () => rebuildViews(), rebuildViews: () => rebuildViews(),
+  physicsSim, viewObjects, projectSettings: () => projectSettings, togglePhysics,
   openAISettings, saveAISettings,
   findUISource: (uid) => uiSourceMap.get(uid) || [], askMarks: () => collectAskMarks(), insertAskMark,
   transformControls, syncEditGizmo };
