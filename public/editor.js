@@ -1516,7 +1516,6 @@ function renderEditor() {
   if (!t) { setSaved('', ''); document.getElementById('ed-cursor').textContent = '行 1, 列 1'; }
   updateCursor();
   renderHighlight();
-  renderAskMarks();
 }
 
 function setSaved(text, cls) {
@@ -1569,7 +1568,6 @@ function setView(v) {
   document.getElementById('viewport-panel').classList.toggle('hidden', v !== 'viewport');
   document.getElementById('editor-panel').classList.toggle('hidden', v !== 'code');
   document.getElementById('graph-panel').classList.toggle('hidden', v !== 'graph');
-  document.getElementById('code-ask').classList.toggle('hidden', v !== 'code');
   if (v === 'viewport') { resize(); layoutPreview(); }
   if (v === 'graph') {
     if (graphMode === 'code') loadCodeGraph();
@@ -1930,6 +1928,7 @@ async function initWorkspace() {
     // Back to the home page: stop the project, drop the document and the
     // file tree, keep the window layout. Nothing is written to disk.
     await stopPreview({ silent: true });
+    resetAISession();
     fileState.dir = null;
     closeAllTabs({ reason: '关闭工作目录' });
     select(null);
@@ -2431,6 +2430,7 @@ function shortDir(p) { return p ? p.split(/[\\/]/).pop() : ''; }
 async function applyWorkspace(dir) {
   // Tabs and the code graph belong to the previous root; clear them before
   // the new directory is applied so nothing from it carries over.
+  resetAISession();
   clearTimeout(sceneSaveTimer);
   closeAllTabs();
   fileState.dir = dir;
@@ -3228,7 +3228,7 @@ async function insertCodeIntoEditor(code, replace) {
   ta.value = ta.value.slice(0, s) + code + ta.value.slice(e);
   ta.setSelectionRange(s + code.length, s + code.length);
   t.text = ta.value; t.dirty = true;
-  renderTabs(); renderHighlight(); updateCursor(); renderAskMarks();
+  renderTabs(); renderHighlight(); updateCursor();
   await flushTab(activeTab);
   toast(replace ? '已替换选区并保存' : '已插入代码并保存');
 }
@@ -3273,22 +3273,24 @@ function renderAIActionCards(reply, ctx) {
   }
   return box;
 }
-function appendAIMessage(role, text, ctx) {
+function appendAIMessage(role, text) {
   const box = document.getElementById('ai-messages');
   if (!box) return null;
-  if (box.querySelector('.empty')) box.innerHTML = '';
   const wrap = document.createElement('div');
   wrap.className = 'ai-msg ' + role;
   const head = document.createElement('div');
   head.className = 'ai-msg-role';
-  head.textContent = role === 'user' ? '我' : role === 'err' ? '错误' : '辅助 AI';
+  head.textContent = role === 'user' ? '我' : role === 'err' ? '错误' : 'AI 对话';
   const body = document.createElement('div');
   body.className = role === 'assistant' ? 'ai-md' : '';
-  if (role === 'assistant') body.innerHTML = renderMarkdownMd(text);
-  else body.textContent = text;
+  if (role === 'assistant' && text) body.innerHTML = renderMarkdownMd(text);
+  else body.textContent = text || '';
   wrap.append(head, body);
-  const cards = role === 'assistant' && ctx ? renderAIActionCards(text, ctx) : null;
-  if (cards) wrap.appendChild(cards);
+  if (role === 'assistant') {
+    const steps = document.createElement('div');
+    steps.className = 'ai-steps hidden';
+    wrap.appendChild(steps);
+  }
   box.appendChild(wrap);
   box.scrollTop = box.scrollHeight;
   return body;
@@ -3371,10 +3373,17 @@ function matchAIContext() {
   }
   return { kind: 'none', label: '未选中内容（自动附带工作目录上下文）', detail: '' };
 }
+function resetAISession() {
+  agentHistory = [];
+  for (const deny of [...pendingApprovals]) deny(false);
+  const box = document.getElementById('ai-messages');
+  if (box) box.innerHTML = '<div class="ai-msg assistant intro"><div class="ai-msg-role">AI 对话</div><div class="ai-md">框选代码或选中节点图卡片后按 Ctrl+K。可调用工具查看文件、搜索代码；修改代码前会先请求许可。</div></div>';
+}
 function toggleAICapsule(force) {
   const el = document.getElementById('ai-capsule');
   const show = force === undefined ? el.classList.contains('hidden') : !!force;
   el.classList.toggle('hidden', !show);
+  if (!show) for (const deny of [...pendingApprovals]) deny(false);
   if (show) {
     const ctx = matchAIContext();
     const tag = document.getElementById('ai-capsule-match');
@@ -3413,32 +3422,288 @@ async function askAI(question, ctx = matchAIContext()) {
   messages.push({ role: 'user', content: question });
   const r = await lw().aiChat(messages);
   if (!r?.ok) throw new Error(r?.error || 'AI 请求失败');
-  return r.value;
+  return r.value?.content || '';
+}
+
+// ---- editor agent: tool calling, streaming output, edits need permission ----
+const AGENT_TOOLS = [
+  { type: 'function', function: { name: 'list_files', description: '列出工作目录中的文件与子目录（相对路径）。', parameters: { type: 'object', properties: { path: { type: 'string', description: '相对工作目录的路径，留空为根目录' } } } } },
+  { type: 'function', function: { name: 'read_file', description: '读取工作目录内的文本文件，返回带行号的内容。', parameters: { type: 'object', properties: { path: { type: 'string' }, start_line: { type: 'integer' }, end_line: { type: 'integer' } }, required: ['path'] } } },
+  { type: 'function', function: { name: 'search_code', description: '在工作目录源码中搜索文本，返回命中的文件、行号与片段。', parameters: { type: 'object', properties: { query: { type: 'string' }, max_results: { type: 'integer' } }, required: ['query'] } } },
+  { type: 'function', function: { name: 'open_file', description: '在编辑器中打开文件并跳到指定行，方便用户查看。', parameters: { type: 'object', properties: { path: { type: 'string' }, line: { type: 'integer' } }, required: ['path'] } } },
+  { type: 'function', function: { name: 'edit_file', description: '把文件中唯一匹配的 old_text 替换为 new_text。需要用户许可后才会写入。', parameters: { type: 'object', properties: { path: { type: 'string' }, old_text: { type: 'string' }, new_text: { type: 'string' }, reason: { type: 'string' } }, required: ['path', 'old_text', 'new_text'] } } },
+  { type: 'function', function: { name: 'write_file', description: '覆盖写入或新建整个文件。需要用户许可后才会写入。', parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' }, reason: { type: 'string' } }, required: ['path', 'content'] } } }
+];
+let agentHistory = [];
+const pendingApprovals = new Set();
+let aiStreamSeq = 0;
+const aiStreamHandlers = new Map();
+let aiStreamWired = false;
+function wireAIStream() {
+  if (aiStreamWired) return;
+  aiStreamWired = true;
+  lw().onAIDelta?.((msg) => {
+    const fn = msg && aiStreamHandlers.get(msg.requestId);
+    if (fn) fn(msg.delta);
+  });
+}
+async function callAIStream(messages, tools, onDelta) {
+  wireAIStream();
+  const requestId = 's' + (++aiStreamSeq) + '_' + Date.now().toString(36);
+  if (onDelta) aiStreamHandlers.set(requestId, onDelta);
+  try {
+    const r = await lw().aiChatStream(requestId, { messages, tools });
+    if (!r?.ok) throw new Error(r?.error || 'AI 请求失败');
+    return r.value;
+  } finally {
+    aiStreamHandlers.delete(requestId);
+  }
+}
+function addAgentStep(wrap, text) {
+  const steps = wrap.querySelector('.ai-steps');
+  if (!steps) return null;
+  steps.classList.remove('hidden');
+  const d = document.createElement('div');
+  d.className = 'ai-step';
+  d.textContent = text;
+  steps.appendChild(d);
+  const box = document.getElementById('ai-messages');
+  if (box) box.scrollTop = box.scrollHeight;
+  return d;
+}
+function toolStepLabel(name, args) {
+  const p = String(args?.path || '').replace(/^\.\//, '');
+  if (name === 'list_files') return `列目录 ${p || '/'}`;
+  if (name === 'read_file') return `读取 ${p}${args?.start_line || args?.end_line ? ` (${args.start_line || 1}-${args.end_line || '末'})` : ''}`;
+  if (name === 'search_code') return `搜索「${String(args?.query || '').slice(0, 40)}」`;
+  if (name === 'open_file') return `打开 ${p}${args?.line ? ':' + args.line : ''}`;
+  if (name === 'edit_file') return `修改 ${p} (等待许可)`;
+  if (name === 'write_file') return `写入 ${p} (等待许可)`;
+  return name;
+}
+function diffSummary(before, after) {
+  const a = String(before ?? '').split('\n'), b = String(after ?? '').split('\n');
+  let p = 0;
+  while (p < a.length && p < b.length && a[p] === b[p]) p++;
+  let sa = a.length - 1, sb = b.length - 1;
+  while (sa >= p && sb >= p && a[sa] === b[sb]) { sa--; sb--; }
+  const removed = a.slice(p, sa + 1), added = b.slice(p, sb + 1);
+  const lines = [];
+  for (const l of removed.slice(0, 8)) lines.push('- ' + l.slice(0, 160));
+  if (removed.length > 8) lines.push(`- ... 其余 ${removed.length - 8} 行`);
+  for (const l of added.slice(0, 8)) lines.push('+ ' + l.slice(0, 160));
+  if (added.length > 8) lines.push(`+ ... 其余 ${added.length - 8} 行`);
+  return { text: lines.join('\n') || '(无行级差异)', stats: `+${added.length} -${removed.length}` };
+}
+function requestEditApproval({ path, before, after, note }) {
+  const box = document.getElementById('ai-messages');
+  if (!box) return Promise.resolve(false);
+  const wrap = document.createElement('div');
+  wrap.className = 'ai-approve';
+  const summary = diffSummary(before, after);
+  const title = document.createElement('div');
+  title.className = 'ai-approve-title';
+  const baseTitle = `${note} ${path} (${summary.stats})`;
+  title.textContent = `需要许可: ${baseTitle}`;
+  const diff = document.createElement('div');
+  diff.className = 'ai-approve-diff';
+  diff.textContent = summary.text;
+  const btns = document.createElement('div');
+  btns.className = 'ai-approve-btns';
+  const allow = document.createElement('button');
+  allow.type = 'button'; allow.className = 'allow'; allow.textContent = '允许修改';
+  const deny = document.createElement('button');
+  deny.type = 'button'; deny.textContent = '拒绝';
+  btns.append(allow, deny);
+  wrap.append(title, diff, btns);
+  box.appendChild(wrap);
+  box.scrollTop = box.scrollHeight;
+  return new Promise((resolve) => {
+    const finish = (ok) => {
+      if (!pendingApprovals.has(finish)) return;
+      pendingApprovals.delete(finish);
+      wrap.classList.add('done');
+      title.textContent = (ok ? '已允许: ' : '已拒绝: ') + baseTitle;
+      resolve(ok);
+    };
+    pendingApprovals.add(finish);
+    allow.onclick = () => finish(true);
+    deny.onclick = () => finish(false);
+  });
+}
+function syncOpenTabAfterAgentWrite(path, content) {
+  const key = tabs.has(path) ? path : [...tabs.keys()].find((k) => k.replace(/^\.\//, '') === path);
+  if (!key) {
+    try { scheduleTreeRefresh(); } catch { /* tree refresh is optional */ }
+    return;
+  }
+  const t = tabs.get(key);
+  t.text = content;
+  t.dirty = false;
+  if (activeTab === key) {
+    renderEditor();
+    if (state.view === 'graph' && graphMode === 'code') loadCodeGraph();
+  }
+  renderTabs();
+  try { scheduleTreeRefresh(); } catch { /* optional */ }
+}
+async function executeAgentTool(name, args) {
+  if (name === 'list_files') {
+    const r = await lw().listDir(String(args?.path || '').replace(/^\.\//, ''));
+    if (!r?.ok) throw new Error(r?.error || '无法列出目录');
+    const entries = (r.value?.entries || []).slice(0, 160);
+    const text = entries.length
+      ? entries.map((e) => `${e.kind === 'dir' ? '[dir]' : '[file]'} ${e.path}${e.size != null ? ` (${e.size}B)` : ''}`).join('\n')
+      : '(空目录)';
+    return { text, summary: `${entries.length} 项` };
+  }
+  if (name === 'read_file') {
+    const path = String(args?.path || '').replace(/^\.\//, '');
+    if (!path) throw new Error('缺少 path');
+    const r = await lw().readFile(path);
+    if (!r?.ok) throw new Error(r?.error || '读取失败');
+    const all = String(r.value ?? '').split('\n');
+    let from = Math.max(1, Number(args?.start_line) || 1);
+    let to = Math.min(all.length, Number(args?.end_line) || all.length);
+    if (to - from > 350) to = from + 349;
+    let out = '';
+    for (let i = from; i <= to; i++) {
+      const row = `${i}: ${all[i - 1]}`;
+      if (out.length + row.length > 16000) { out += `\n... (截断，共 ${all.length} 行)`; break; }
+      out += (out ? '\n' : '') + row;
+    }
+    return { text: out || '(空文件)', summary: `${from}-${to}/${all.length} 行` };
+  }
+  if (name === 'search_code') {
+    const query = String(args?.query || '').trim();
+    if (!query) throw new Error('缺少 query');
+    const r = await lw().findInFiles([query]);
+    if (!r?.ok) throw new Error(r?.error || '搜索失败');
+    const limit = Math.max(1, Math.min(60, Number(args?.max_results) || 30));
+    const all = r.value || [];
+    const text = all.slice(0, limit).map((h) => `${h.path}:${h.line}: ${h.snippet}`).join('\n') || `(没有找到「${query}」)`;
+    return { text, summary: `${all.length} 处` };
+  }
+  if (name === 'open_file') {
+    const path = String(args?.path || '').replace(/^\.\//, '');
+    if (!path) throw new Error('缺少 path');
+    const line = Math.max(1, Number(args?.line) || 1);
+    await openFile(path, { activate: false });
+    if (!tabs.has(path)) throw new Error('文件不存在: ' + path);
+    jumpToCodeLine(line, path);
+    return { text: `已在编辑器打开 ${path}:${line}`, summary: `打开 ${path}:${line}` };
+  }
+  if (name === 'edit_file' || name === 'write_file') {
+    const path = String(args?.path || '').replace(/^\.\//, '');
+    if (!path) throw new Error('缺少 path');
+    const cur = await lw().readFile(path);
+    const before = cur?.ok ? String(cur.value ?? '') : null;
+    let next;
+    if (name === 'write_file') {
+      next = String(args?.content ?? '');
+      if (before === next) return { text: '文件内容没有变化，未写入。', summary: '无变化' };
+    } else {
+      if (before == null) throw new Error('文件不存在: ' + path);
+      const oldText = String(args?.old_text ?? '');
+      if (!oldText) throw new Error('缺少 old_text');
+      const idx = before.indexOf(oldText);
+      if (idx < 0) throw new Error('old_text 在文件中未找到');
+      if (before.indexOf(oldText, idx + oldText.length) >= 0) throw new Error('old_text 匹配多处，请提供更多上下文');
+      next = before.slice(0, idx) + String(args?.new_text ?? '') + before.slice(idx + oldText.length);
+    }
+    const ok = await requestEditApproval({
+      path, before: before ?? '', after: next,
+      note: args?.reason || (before == null ? '创建' : '修改')
+    });
+    if (!ok) return { text: '用户拒绝修改，文件未变更。', summary: '用户拒绝' };
+    const w = await lw().writeFile(path, next);
+    if (!w?.ok) throw new Error(w?.error || '写入失败');
+    syncOpenTabAfterAgentWrite(path, next);
+    log(`AI 修改已应用 ${path}`, 'ok');
+    return { text: `已写入 ${path} (${next.split('\n').length} 行)`, summary: '已写入' };
+  }
+  throw new Error('未知工具: ' + name);
+}
+async function runAgentTool(name, args, wrap) {
+  const step = addAgentStep(wrap, toolStepLabel(name, args));
+  try {
+    const out = await executeAgentTool(name, args);
+    if (step) step.textContent = toolStepLabel(name, args) + (out.summary ? ' → ' + out.summary : '');
+    return out.text;
+  } catch (err) {
+    const msg = '工具失败: ' + (err?.message || err);
+    if (step) step.textContent = toolStepLabel(name, args) + ' → 失败';
+    return msg;
+  }
+}
+async function runAgentLoop(ctx) {
+  for (let round = 0; round < 8; round++) {
+    const body = appendAIMessage('assistant', '');
+    const wrap = body.parentElement;
+    const head = wrap.querySelector('.ai-msg-role');
+    let acc = '';
+    let res;
+    head.textContent = 'AI 对话 · 思考中';
+    try {
+      res = await callAIStream(agentHistory, AGENT_TOOLS, (delta) => {
+        acc += delta;
+        body.innerHTML = renderMarkdownMd(acc);
+        const box = document.getElementById('ai-messages');
+        if (box) box.scrollTop = box.scrollHeight;
+      });
+    } catch (err) {
+      wrap.className = 'ai-msg err';
+      head.textContent = '错误';
+      body.textContent = String(err?.message || err);
+      if (/API Key/.test(String(err?.message || ''))) openAISettings();
+      return;
+    }
+    const content = res?.content || '';
+    const toolCalls = res?.toolCalls || [];
+    if (content !== acc) body.innerHTML = renderMarkdownMd(content);
+    if (!toolCalls.length) {
+      head.textContent = 'AI 对话';
+      if (!content.trim()) body.innerHTML = renderMarkdownMd('（无文字回复）');
+      agentHistory.push({ role: 'assistant', content });
+      const cards = renderAIActionCards(content, ctx);
+      if (cards) wrap.appendChild(cards);
+      const box = document.getElementById('ai-messages');
+      if (box) box.scrollTop = box.scrollHeight;
+      return;
+    }
+    head.textContent = 'AI 对话 · 调用工具';
+    agentHistory.push({ role: 'assistant', content: content || null, tool_calls: toolCalls });
+    for (const tc of toolCalls) {
+      let args = {};
+      try { args = JSON.parse(tc.function.arguments || '{}') || {}; }
+      catch { args = {}; }
+      const out = await runAgentTool(tc.function.name, args, wrap);
+      agentHistory.push({ role: 'tool', tool_call_id: tc.id, name: tc.function.name, content: out });
+    }
+  }
+  appendAIMessage('assistant', '已达到单轮工具调用上限 (8)，请继续提问以推进。');
 }
 async function sendCapsuleQuestion() {
   const input = document.getElementById('ai-input');
   const q = input.value.trim();
   if (!q) return;
+  const box = document.getElementById('ai-messages');
+  if (box) box.querySelectorAll('.ai-msg.intro').forEach((n) => n.remove());
   input.value = '';
+  input.style.height = '';
   capsuleQuestion = q;
   const ctx = matchAIContext();
   appendAIMessage('user', q);
-  const holder = appendAIMessage('assistant', '请求中...');
-  try {
-    const reply = await askAI(q, ctx);
-    holder.innerHTML = renderMarkdownMd(reply);
-    const cards = renderAIActionCards(reply, ctx);
-    if (cards) holder.parentElement.appendChild(cards);
-    holder.parentElement.scrollIntoView({ block: 'nearest' });
-  } catch (err) {
-    const wrap = holder.parentElement;
-    wrap.className = 'ai-msg err';
-    wrap.querySelector('.ai-msg-role').textContent = '错误';
-    holder.textContent = String(err?.message || err);
-    if (/API Key/.test(String(err?.message))) openAISettings();
-  }
+  const context = buildAIContext(ctx);
+  const first = agentHistory.length === 0;
+  agentHistory.push({ role: 'user', content: (first && context ? '【当前编辑器上下文】\n' + context + '\n\n' : '') + q });
+  const sendBtn = document.getElementById('btn-ai-send');
+  if (sendBtn) sendBtn.disabled = true;
+  try { await runAgentLoop(ctx); }
+  finally { if (sendBtn) sendBtn.disabled = false; }
   renderAIContext();
 }
+
 // ---- source @lw:ask markers + code question block ----------------------------------
 function askCommentPrefix(path) {
   const ext = (String(path || '').split('.').pop() || '').toLowerCase();
@@ -3465,36 +3730,13 @@ function collectAskMarks() {
   }
   return out;
 }
-function renderAskMarks() {
-  const box = document.getElementById('ask-marks');
-  if (!box) return;
-  const f = document.getElementById('ask-file');
-  if (f) f.textContent = activeTab || '';
-  box.innerHTML = '';
-  const marks = collectAskMarks();
-  if (!marks.length) {
-    const s = document.createElement('span');
-    s.className = 'ask-mark none';
-    s.textContent = '无标记（点「插入标记」在光标处添加）';
-    box.appendChild(s);
-    return;
-  }
-  for (const m of marks) {
-    const b = document.createElement('button');
-    b.className = 'ask-mark';
-    b.textContent = `L${m.line} ${m.uid}${m.text ? ' ' + m.text.slice(0, 36) : ''}`;
-    b.title = `${m.path}:${m.line}\n${m.raw}`;
-    b.onclick = () => jumpToCodeLine(m.line, m.path);
-    box.appendChild(b);
-  }
-}
 async function insertAskMark(question) {
   if (!activeTab) { toast('先打开一个代码文件'); return; }
   const ta = codeEl();
   const t = tabs.get(activeTab);
   if (!t) return;
   t.text = ta.value;
-  const raw = typeof question === 'string' ? question : (document.getElementById('ask-input').value || '');
+  const raw = typeof question === 'string' ? question : '';
   const q = raw.trim().replace(/\s+/g, ' ').slice(0, 120) || '待补充提问';
   const uid = 'm' + Date.now().toString(36).slice(-4) + Math.random().toString(36).slice(2, 4);
   const line = `${askCommentPrefix(activeTab)} @lw:ask ${uid} ${q}${askCommentSuffix(activeTab)}`;
@@ -3505,7 +3747,7 @@ async function insertAskMark(question) {
   ta.setSelectionRange(pos + insert.length, pos + insert.length);
   t.text = ta.value;
   t.dirty = true;
-  renderTabs(); renderHighlight(); updateCursor(); renderAskMarks();
+  renderTabs(); renderHighlight(); updateCursor();
   const ok = await flushTab(activeTab);
   if (ok) {
     const markLine = ta.value.slice(0, lineStart).split('\n').length;
@@ -3513,27 +3755,8 @@ async function insertAskMark(question) {
     toast('已插入标记并保存');
   }
 }
-async function sendCodeAsk() {
-  const inp = document.getElementById('ask-input');
-  const q = inp.value.trim();
-  if (!q) { toast('先输入问题'); return; }
-  const reply = document.getElementById('ask-reply');
-  reply.classList.remove('hidden');
-  reply.textContent = '请求中...';
-  try { reply.textContent = await askAI(q); }
-  catch (err) {
-    reply.textContent = String(err?.message || err);
-    if (/API Key/.test(String(err?.message))) openAISettings();
-  }
-}
-
 function initAIAssistant() {
   document.getElementById('btn-settings').onclick = openAISettings;
-  document.getElementById('btn-ask-mark').onclick = insertAskMark;
-  document.getElementById('btn-ask-send').onclick = sendCodeAsk;
-  document.getElementById('ask-input').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendCodeAsk(); }
-  });
   document.getElementById('btn-ai-settings').onclick = openAISettings;
   document.getElementById('btn-ai-close').onclick = () => toggleAICapsule(false);
   document.getElementById('btn-ai-settings-close').onclick = closeAISettings;
@@ -3541,9 +3764,11 @@ function initAIAssistant() {
   document.getElementById('btn-ai-settings-save').onclick = () => saveAISettings(false);
   document.getElementById('btn-ai-key-clear').onclick = () => saveAISettings(true);
   document.getElementById('btn-ai-send').onclick = sendCapsuleQuestion;
-  document.getElementById('ai-input').addEventListener('keydown', (e) => {
+  const aiIn = document.getElementById('ai-input');
+  aiIn.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendCapsuleQuestion(); }
   });
+  aiIn.addEventListener('input', () => { aiIn.style.height = 'auto'; aiIn.style.height = Math.min(84, aiIn.scrollHeight) + 'px'; });
   loadAISettings();
 }
 
@@ -4369,9 +4594,9 @@ bridge.connect();
 // Debug handle for CDP-driven probes (.tmp/*.cjs): module scope is invisible
 // to Runtime.evaluate, so expose the few entry points the probes need.
 window.__lwDebug = { tearOut, dockBack, winState, state, doc, select, WINDOWS, toggleWindowHidden, applyWinLayout, layoutPreview,
-  aiSettings: () => aiSettings, aiContext: buildAIContext, askAI, toggleAICapsule, matchAIContext, renderMarkdownMd,
+  aiSettings: () => aiSettings, aiContext: buildAIContext, askAI, toggleAICapsule, matchAIContext, renderMarkdownMd, agentHistory: () => agentHistory,
   openAISettings, saveAISettings,
-  findUISource: (uid) => uiSourceMap.get(uid) || [], askMarks: () => collectAskMarks(), insertAskMark, sendCodeAsk,
+  findUISource: (uid) => uiSourceMap.get(uid) || [], askMarks: () => collectAskMarks(), insertAskMark,
   transformControls, syncEditGizmo };
 
 // Self-test hook: `index.html?selftest=1` runs a functional check and prints a

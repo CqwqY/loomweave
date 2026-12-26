@@ -181,19 +181,6 @@
               <textarea id="code-editor" class="code-editor" spellcheck="false" placeholder="在左侧资源管理器中选择一个文件开始编辑&#10;&#10;Ctrl+S 保存 &#183; Ctrl+W 关闭标签 &#183; F5 运行项目"></textarea>
             </div>
             <div id="editor-status" class="editor-status"><span id="ed-lang">-</span><span id="ed-cursor">行 1, 列 1</span><span id="ed-saved"></span></div>
-            <div id="code-ask" class="code-ask hidden">
-              <div class="code-ask-head">
-                <span class="ask-title">代码提问</span>
-                <span id="ask-file" class="ask-file"></span>
-                <button id="btn-ask-mark" title="在光标处插入 @lw:ask 注释标记并保存">插入标记</button>
-              </div>
-              <div id="ask-marks" class="code-ask-marks"></div>
-              <div class="code-ask-row">
-                <textarea id="ask-input" rows="2" spellcheck="false" placeholder="针对当前文件 / 选区提问 (Ctrl+Enter 发送)"></textarea>
-                <button id="btn-ask-send">提问</button>
-              </div>
-              <div id="ask-reply" class="code-ask-reply hidden"></div>
-            </div>
           </section>
         </section>
         <section id="graph-panel" class="center-pane hidden">
@@ -263,19 +250,20 @@
     <div id="ctx-menu" class="ctx-menu hidden"></div>
   </main>
 
-  <div id="ai-capsule" class="ai-capsule hidden" aria-label="AI 对话胶囊">
+  <div id="ai-capsule" class="ai-capsule hidden" aria-label="AI 对话">
     <div class="capsule-head">
+      <span class="capsule-title">AI 对话</span>
       <span id="ai-capsule-match" class="capsule-match">自动匹配上下文</span>
       <span id="ai-capsule-model" class="ai-model-tag"></span>
       <button id="btn-ai-settings" title="配置辅助 AI">设置</button>
       <button id="btn-ai-close" title="关闭 (Esc)">x</button>
     </div>
     <div id="ai-messages" class="ai-messages capsule-messages">
-      <div class="ai-msg assistant"><div class="ai-msg-role">辅助 AI</div><div class="ai-md">框选代码或选中节点图卡片后按 Ctrl+K，我会自动带上上下文。</div></div>
+      <div class="ai-msg assistant intro"><div class="ai-msg-role">AI 对话</div><div class="ai-md">框选代码或选中节点图卡片后按 Ctrl+K。可调用工具查看文件、搜索代码；修改代码前会先请求许可。</div></div>
     </div>
     <div class="ai-compose capsule-compose">
-      <textarea id="ai-input" rows="2" spellcheck="false" placeholder="针对匹配内容提问 (Ctrl+Enter 发送)"></textarea>
-      <div class="ai-actions"><button id="btn-ai-send">发送</button></div>
+      <textarea id="ai-input" rows="1" spellcheck="false" placeholder="问点什么，或让我改代码 (Ctrl+Enter 发送)"></textarea>
+      <button id="btn-ai-send" title="发送 (Ctrl+Enter)">发送</button>
     </div>
   </div>
 

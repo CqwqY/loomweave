@@ -187,33 +187,104 @@ ipcHandle('ai:saveSettings', (partial) => {
   fs.writeFileSync(AI_SETTINGS_FILE(), JSON.stringify(next, null, 2), 'utf8');
   return publicAISettings(next);
 });
-ipcHandle('ai:chat', async (messages) => {
+// Shared model call: OpenAI-compatible /chat/completions, optional tools and
+// optional SSE streaming (deltas are pushed to the renderer as 'ai:delta').
+const AGENT_SYSTEM = '你可以调用工具查看与修改工作目录中的文件：list_files 列目录，read_file 读文件，search_code 搜索代码，open_file 在编辑器打开并跳转。修改代码必须调用 edit_file 或 write_file，宿主会弹窗请求用户许可；用户拒绝后不要重复尝试同一修改。回答用中文、简洁，引用文件用相对路径与行号。';
+function aiApiMessage(m) {
+  if (m.role === 'tool') return { role: 'tool', tool_call_id: m.tool_call_id, content: String(m.content ?? '') };
+  if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+    return { role: 'assistant', content: m.content == null ? null : String(m.content), tool_calls: m.tool_calls };
+  }
+  return { role: m.role === 'assistant' ? 'assistant' : 'user', content: String(m.content || '') };
+}
+function aiAccumulateToolCalls(acc, deltas) {
+  for (const d of deltas || []) {
+    const i = Number.isInteger(d.index) ? d.index : acc.length;
+    if (!acc[i]) acc[i] = { id: '', type: 'function', function: { name: '', arguments: '' } };
+    if (d.id) acc[i].id = d.id;
+    if (d.function?.name && !acc[i].function.name) acc[i].function.name = d.function.name;
+    if (d.function?.arguments) acc[i].function.arguments += d.function.arguments;
+  }
+}
+async function callAI({ requestId, payload, sender }) {
   const s = readAISettings();
   if (!s.apiKey) throw new Error('未配置 API Key：点顶栏「设置」填写后重试');
   if (!/^https?:\/\//i.test(s.baseURL)) throw new Error('API 地址无效');
+  const messages = Array.isArray(payload) ? payload : payload?.messages;
+  const tools = !Array.isArray(payload) && Array.isArray(payload?.tools) ? payload.tools : null;
   if (!Array.isArray(messages) || !messages.length) throw new Error('没有消息可发送');
+  const stream = !!requestId;
   const url = s.baseURL.replace(/\/+$/, '') + '/chat/completions';
+  const body = {
+    model: s.model,
+    messages: [{ role: 'system', content: AGENT_SYSTEM + '\n' + s.systemPrompt }, ...messages.map(aiApiMessage)],
+    temperature: s.temperature
+  };
+  if (tools && tools.length) { body.tools = tools; body.tool_choice = 'auto'; }
+  if (stream) body.stream = true;
   const res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + s.apiKey },
-    body: JSON.stringify({
-      model: s.model,
-      messages: [{ role: 'system', content: s.systemPrompt }, ...messages.map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: String(m.content || '') }))],
-      temperature: s.temperature
-    }),
-    signal: AbortSignal.timeout(60000)
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(stream ? 180000 : 60000)
   });
-  const text = await res.text();
-  if (!res.ok) throw new Error(`AI 接口 ${res.status}: ${text.slice(0, 240)}`);
-  try {
-    const data = JSON.parse(text);
-    const content = data?.choices?.[0]?.message?.content;
-    if (typeof content !== 'string') throw new Error('AI 返回中没有 choices[0].message.content');
-    return content;
-  } catch (err) {
-    if (/AI 返回中/.test(String(err?.message))) throw err;
-    throw new Error('AI 响应解析失败: ' + text.slice(0, 240));
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`AI 接口 ${res.status}: ${errText.slice(0, 240)}`);
   }
+  const emit = (delta) => {
+    if (!delta || !requestId || !sender || sender.isDestroyed()) return;
+    sender.send('ai:delta', { requestId, delta });
+  };
+  const ct = String(res.headers.get('content-type') || '');
+  let content = '';
+  const tcAcc = [];
+  if (stream && /text\/event-stream/i.test(ct)) {
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    let done = false;
+    while (!done) {
+      const { value, done: rd } = await reader.read();
+      if (rd) break;
+      buf += dec.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if (!data) continue;
+        if (data === '[DONE]') { done = true; break; }
+        let obj;
+        try { obj = JSON.parse(data); } catch { continue; }
+        const delta = obj?.choices?.[0]?.delta || obj?.choices?.[0]?.message;
+        if (!delta) continue;
+        if (typeof delta.content === 'string' && delta.content) { content += delta.content; emit(delta.content); }
+        if (Array.isArray(delta.tool_calls)) aiAccumulateToolCalls(tcAcc, delta.tool_calls);
+      }
+    }
+  } else {
+    const text = await res.text();
+    let data;
+    try { data = JSON.parse(text); } catch { throw new Error('AI 响应解析失败: ' + text.slice(0, 240)); }
+    const msg = data?.choices?.[0]?.message;
+    if (!msg) throw new Error('AI 返回中没有 choices[0].message');
+    if (typeof msg.content === 'string') { content = msg.content; emit(content); }
+    else if (Array.isArray(msg.content)) { content = msg.content.map((x) => x?.text || '').join(''); if (content) emit(content); }
+    if (Array.isArray(msg.tool_calls)) aiAccumulateToolCalls(tcAcc, msg.tool_calls.map((t, i) => ({ ...t, index: i })));
+  }
+  const toolCalls = tcAcc.filter(Boolean).map((t) => ({
+    id: t.id || 'call_' + Math.random().toString(36).slice(2, 10),
+    type: 'function',
+    function: { name: t.function.name, arguments: t.function.arguments || '{}' }
+  }));
+  return { content, toolCalls };
+}
+ipcHandle('ai:chat', (payload) => callAI({ payload }));
+ipcMain.handle('ai:chat-stream', async (_e, requestId, payload) => {
+  try { return { ok: true, value: await callAI({ requestId: String(requestId || ''), payload, sender: _e.sender }) }; }
+  catch (err) { return { ok: false, error: String(err?.message || err) }; }
 });
 ipcHandle('shell:openExternal', async (url) => {
   // Only http(s) URLs: the editor never passes file:// or custom schemes here.
